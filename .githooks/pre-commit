@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Pre-commit hygiene hook for GFX100SFirmwarePatch.
+
+Blocks accidental staging of:
+  - Proprietary firmware inputs (*.DAT) or stray binary dumps (*.bin outside packer/assets/)
+  - Hardcoded local home paths (/Users/..., /home/...)
+  - Common third-party camera/brand strings in staged source files
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import subprocess
+import sys
+
+BLOCKED_EXTS = {".dat", ".elf", ".img", ".raf", ".mov", ".mp4", ".dng", ".dmp"}
+PATH_RE = re.compile(r"(?:/Users/|/home/)[A-Za-z0-9._-]+/")
+BRAND_TERMS = (
+    "nik" "on",
+    "so" "ny",
+    "ar" "ri",
+    "can" "on",
+    "lei" "ca",
+    "hassel" "blad",
+    "om-" "1",
+    "ri" "coh",
+    "davin" "ci",
+    "premi" "ere",
+    "tenta" "cle",
+    "reala " "ace",
+    "forte " "chrome",
+    "nostalgic " "neg",
+    "fuji-x-" "weekly",
+    "cinema" "dng",
+    "f-log" "2",
+)
+BRAND_RE = re.compile(r"\b(?:" + "|".join(re.escape(t) for t in BRAND_TERMS) + r")\b", re.I)
+SCAN_SUFFIXES = {".c", ".h", ".S", ".py", ".md", ".txt", ".json"}
+SKIP_BRAND_FILES = {"NOTICE.md", "CHANGELOG.md", ".githooks/pre-commit"}
+
+
+def staged_files() -> list[str]:
+    out = subprocess.check_output(
+        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+        text=True,
+    )
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def main() -> int:
+    errors: list[str] = []
+    for rel in staged_files():
+        p = pathlib.Path(rel)
+        suf = p.suffix.lower()
+        if suf in BLOCKED_EXTS:
+            errors.append(f"blocked firmware/media extension: {rel}")
+            continue
+        if suf == ".bin" and not rel.startswith("packer/assets/"):
+            errors.append(f"stray binary outside packer/assets/: {rel}")
+            continue
+        if p.suffix not in SCAN_SUFFIXES or not p.exists():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for idx, line in enumerate(text.splitlines(), 1):
+            if PATH_RE.search(line):
+                errors.append(f"hardcoded local path in {rel}:{idx}")
+            if rel not in SKIP_BRAND_FILES:
+                m = BRAND_RE.search(line)
+                if m:
+                    errors.append(f"blocked brand term '{m.group(0)}' in {rel}:{idx}")
+    if errors:
+        print("pre-commit blocked commit:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

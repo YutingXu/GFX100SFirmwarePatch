@@ -1,0 +1,43 @@
+# Firmware inputs, generated images, and local scratch are excluded.
+# Only reviewed open-source loader assets under packer/assets/ are tracked.
+build/
+sd_cards/
+out/
+local_data/
+*.DAT
+*.dat
+*.bin
+*.BIN
+*.elf
+*.o
+*.su
+*.a
+*.img
+*.zip
+*.tar.gz
+*.MOV
+*.mov
+*.MP4
+*.mp4
+*.RAF
+*.raf
+*.HIF
+*.hif
+*.DNG
+*.dng
+*.cube
+*.flog
+*.dmp
+*.DMP
+*.pyc
+__pycache__/
+.venv/
+venv/
+.DS_Store
+.env
+.env.*
+credentials.json
+secrets.json
+
+# Tracked open-source loader binaries (GPL-3.0 / MIT clean-room assets)
+!/packer/assets/*.bin
