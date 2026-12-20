@@ -19,7 +19,7 @@ int stock_pair(const uint8_t *f, const uint8_t *img, uint32_t w, uint32_t h, uin
 int gfx_eye_search_candidate(uint16_t *point, const uint8_t *img, uint32_t w, uint32_t h,
                              uint32_t span, const uint16_t *params, uint32_t roll, uint32_t eye) {
     assert(++calls == 1 && eye == expected_eye);
-    assert(img == image && w == 320 && h == 240 && span == 35 && roll == 30);
+    assert(img == image && w == 320 && h == 240 && span == face[12] * 35u / 100u && roll == 30);
     assert(params[0] == 160 && params[1] == 40 && params[2] == 40 &&
            params[3] == 40 && params[4] == 40);
     assert(point[0] == (eye == 9 ? 100 : 150) && point[1] == 120);
@@ -75,5 +75,11 @@ int main(void) {
     candidate[0] = 149;
     expected_eye = 10;
     check(1, 149, 118);
+    face[12] = 19; /* 20% is 3.8 px. */
+    candidate[0] = 150; candidate[1] = 120;
+    primary[0] = 147; primary[1] = 120;
+    check(1, 0, 0);
+    primary[1] = 123; /* diagonal separation exceeds 3.8 px */
+    check(1, 150, 120);
     return 0;
 }

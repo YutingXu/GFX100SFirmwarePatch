@@ -28,12 +28,13 @@ A point counts as accurate here if its distance from the corresponding label is 
 | 40 × 40 | Off | 2,493 | 2,188 (71.93%) | 853 | 168,983 |
 | 40 × 40 | On | 2,758 | 2,425 (79.72%) | 1,060 | 202,982 |
 | 36 × 36 | Off | 2,731 | 2,412 (79.29%) | 1,020 | 143,293 |
-| 36 × 36 | On | 2,857 | 2,521 (82.87%) | 1,115 | 171,728 |
+| 36 × 36 | On | 2,857 | 2,521 (82.87%) | 1,115 | 171,729 |
 
-On the 36-pixel grid, retry added 126 points. Of these, 109 met the tolerance and 17 fell outside it. Existing points were unchanged. The instruction counts include the loop over image pairs in the FujiMod Dynarmic Cortex-A7 runner. They exclude face detection, scheduling and lens movement. The benchmark uses the actual 2.13 pair routine and compiled slot A hooks with initialized menu state. No photographs or models are distributed with the patcher.
+On the 36-pixel grid, retry added 126 points. Of these, 109 met the tolerance and 17 fell outside it. Existing points on that grid were unchanged. Comparing 36 with retry to 40 without retry, 433 points moved inside the tolerance and 100 moved outside it or were lost. The instruction counts include the loop over image pairs in the FujiMod Dynarmic Cortex-A7 runner. They exclude face detection, scheduling and lens movement. The benchmark uses the actual 2.13 pair routine and compiled slot A hooks with initialized menu state. No photographs or models are distributed with the patcher.
 
 ## Remaining checks
 
+- Check task stack headroom and deadline margin on the camera. The retry wrapper adds a stack frame around the stock pair call.
 - Compare closed eyes, occlusion, side views and small subjects in AF-S and AF-C. Record first correct lock, reacquisition, wrong-eye switches and missed shutter deadlines.
 - AF-centered face recovery remains unimplemented. BioID supplies frontal faces and cannot measure false face detections on empty scenes. The local FujiMod XP4 face device models register traffic and returns no detections. Before adding a crop pass, compare full-frame and AF-centered detection on labeled negative scenes and multi-person sequences using real XP4 results. Measure new off-target boxes and subject switches as well as reacquisition.
 - Run `python3 -m unittest discover -s tests -v` for the hook checks and, where host Clang is available, the sanitizer regressions.

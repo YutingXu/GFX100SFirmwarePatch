@@ -48,9 +48,10 @@ static int search_pair(const uint8_t *face, const uint8_t *image,
     /* Stay near the expected eye and away from the other pupil in any roll. */
     int dx = candidate[0] - seeds[missing], dy = candidate[1] - seeds[missing + 1];
     int px = candidate[0] - partner[0], py = candidate[1] - partner[1];
-    uint32_t drift = span / 10, separation = span / 5;
+    /* Round the squared minimum up, including for diagonal distances. */
+    uint32_t drift = span / 10, min_sep_sq = (span * span + 24u) / 25u;
     if ((uint32_t)(dx * dx + dy * dy) <= drift * drift &&
-        (uint32_t)(px * px + py * py) >= separation * separation) {
+        (uint32_t)(px * px + py * py) >= min_sep_sq) {
         points[missing] = candidate[0];
         points[missing + 1] = candidate[1];
     }
