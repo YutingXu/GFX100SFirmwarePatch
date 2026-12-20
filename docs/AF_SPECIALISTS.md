@@ -2,6 +2,8 @@
 
 **Use the selected subject mode to pick one model.** This offline experiment trains independent Bird, Animal and Vehicle detectors. The Animal and Vehicle pilots improved on the full-width baseline in the VOC comparison. Bird produced too many false triggers. All three still miss most targets. Leave lens control and the stock face list untouched.
 
+The [expanded Bird trial](BIRD_TRIAL.md) adds CUB, more negative scenes and a separate threshold calibration set.
+
 ## Selection and memory
 
 | Camera mode | Menu ID | Offline weights | Target |
