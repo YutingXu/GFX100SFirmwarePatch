@@ -26,13 +26,21 @@ class Context(ct.Structure):
                 ("nms", ct.c_uint8), ("reserved", ct.c_uint8)]
 
 
+class PackedContext(Context):
+    _fields_ = [("packed", ct.c_uint32 * (11248//2))]
+
+
 class Detector:
-    def __init__(self, blob, mode=None):
+    def __init__(self, blob, mode=None, *, packed=False):
         self.specialist = blob[:4] == b"GSCS"
         if self.specialist:
             if mode not in MODES or len(blob) < 64 or struct.unpack_from("<I", blob, 32)[0] != MODES[mode][0]:
                 raise ValueError("GSCS requires a matching subject mode")
         self.defines = ("-DGFX_SUBJECT_SPECIALIST_BENCH",) if self.specialist else ()
+        if packed:
+            if not self.specialist:
+                raise ValueError("Only GSCS supports the packed experiment")
+            self.defines += ("-DGFX_SUBJECT_PACKED_BENCH",)
         self.arena_bytes = 27648 if self.specialist else 55296
         self.head_offset = 18432 if self.specialist else 36864
         self.head_bytes = 36 * (5 if self.specialist else 11)
@@ -49,7 +57,7 @@ class Detector:
         self.detect = self.lib.gfx_pro_subject_cnn_detect
         self.detect.argtypes = [ptr, ptr, u32, u32, u32, ptr, u32, ptr, u32]
         self.detect.restype = ct.c_int32
-        self.ctx = Context()
+        self.ctx = PackedContext() if packed else Context()
         self.model = ct.create_string_buffer(blob)  # zero-copy loader borrows this storage
         self.arena = (u32 * (self.arena_bytes // 4))()
         init(ct.byref(self.ctx))

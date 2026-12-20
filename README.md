@@ -51,6 +51,8 @@ Status labels reflect actual build/test state:
 
 ### Focus & Assist
 
+[Follow autofocus from live view to capture](docs/AF_SYSTEM.md), including which changes run on the camera and how the offline detectors perform.
+
 | Feature | Status | Technical Notes |
 |---|---|---|
 | **Core 3 PDAF Curve Bounds Guard** | Verified on Hardware | Defensive bounds guard on `paf_sub0/1` (`0x0254650C`) preventing invalid PDAF curve panics. |

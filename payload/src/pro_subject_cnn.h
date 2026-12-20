@@ -156,6 +156,13 @@ typedef struct ProSubjCnnCtx {
     int8_t         obj_thresh_q;    /* INT8 objectness logit threshold */
     uint8_t        nms_iou_pct;     /* Greedy NMS IoU threshold (1..99) */
     uint8_t        reserved;
+#ifdef GFX_SUBJECT_PACKED_BENCH
+#ifndef GFX_SUBJECT_SPECIALIST_BENCH
+#error "Packed benchmark requires the GSCS research build"
+#endif
+    /* Offline only. Keep this context off the camera task stack. */
+    uint32_t packed[PRO_SUBJ_TOTAL_WEIGHTS / 2u];
+#endif
 } ProSubjCnnCtx;
 
 /* ============================================================================

@@ -269,6 +269,9 @@ typedef struct ModelPtrs {
     const int32_t *biases;
     const int32_t *mults;
     const uint8_t *shifts;
+#ifdef GFX_SUBJECT_PACKED_BENCH
+    const uint32_t *packed;
+#endif
 } ModelPtrs;
 
 static void conv3x3_s2_stem(const int8_t    *in_img,
@@ -363,6 +366,57 @@ static void dw_conv3x3_i8(const int8_t    *in,
     }
 }
 
+#ifdef GFX_SUBJECT_PACKED_BENCH
+/* Sign-extend pairs once, interleave four filters, then reuse each input pair.
+ * All five hidden GSCS pointwise layers have input depths divisible by eight,
+ * with at most 64 channels. Leave the odd five-output head on the generic path. */
+static uint32_t pack_pair(const int8_t *x) {
+    return (uint16_t)x[0] | ((uint32_t)(uint16_t)x[1] << 16);
+}
+
+static void pack_filters(ProSubjCnnCtx *ctx) {
+    for (unsigned id = L_DS1_PW; id <= L_DS5_PW; id += 2) {
+        const LayerDesc *ld = k_layers + id;
+        const int8_t *src = (const int8_t *)(ctx->model_base + SUBJ_OFF_WEIGHTS + ld->w_off);
+        uint32_t *dst = ctx->packed + ld->w_off/2;
+        for (unsigned c = 0; c < ld->out_c; c += 4)
+            for (unsigned i = 0; i < ld->in_c; i += 2)
+                for (unsigned j = c; j < c+4; ++j)
+                    *dst++ = pack_pair(src+j*ld->in_c+i);
+    }
+}
+
+static inline int32_t dot_pair(uint32_t a, uint32_t b, int32_t acc) {
+#if defined(__arm__) && defined(__ARM_FEATURE_DSP)
+    return __builtin_arm_smlad(a, b, acc);
+#else
+    return acc + (int16_t)a*(int16_t)b + (int16_t)(a>>16)*(int16_t)(b>>16);
+#endif
+}
+
+static void packed_pw(const int8_t *in, uint32_t spatial, const LayerDesc *ld,
+                      const ModelPtrs *mp, int8_t *out) {
+    uint32_t input[32];
+    for (unsigned p = 0; p < spatial; ++p) {
+        for (unsigned i = 0; i < ld->in_c; i += 2)
+            input[i/2] = pack_pair(in + i);
+        in += ld->in_c;
+        const uint32_t *w = mp->packed + ld->w_off/2;
+        for (unsigned c = 0; c < ld->out_c; c += 4) {
+            int32_t sums[4] = {0,0,0,0};
+            for (unsigned i = 0; i < ld->in_c/2u; ++i) {
+                for (unsigned j = 0; j < 4; ++j)
+                    sums[j] = dot_pair(input[i], *w++, sums[j]);
+            }
+            for (unsigned j = 0; j < 4; ++j) {
+                unsigned k = ld->ch_off + c + j;
+                *out++ = requant_i32_to_i8(sums[j], mp->biases[k], mp->mults[k], mp->shifts[k], 1u);
+            }
+        }
+    }
+}
+#endif
+
 static void pw_conv1x1_i8(const int8_t    *in,
                           uint32_t         spatial,
                           uint32_t         layer_id,
@@ -370,6 +424,12 @@ static void pw_conv1x1_i8(const int8_t    *in,
                           const ModelPtrs *mp,
                           int8_t          *out) {
     const LayerDesc *ld = &k_layers[layer_id];
+#ifdef GFX_SUBJECT_PACKED_BENCH
+    if (layer_id != L_HEAD) {
+        packed_pw(in, spatial, ld, mp, out);
+        return;
+    }
+#endif
     uint32_t in_c  = ld->in_c;
     uint32_t out_c = ld->out_c;
     const int8_t  *w_base = mp->weights + ld->w_off;
@@ -638,6 +698,9 @@ int32_t gfx_pro_subject_cnn_load_model(ProSubjCnnCtx *ctx,
 
     ctx->model_base     = raw;
     ctx->model_bytes    = blob_bytes;
+#ifdef GFX_SUBJECT_PACKED_BENCH
+    pack_filters(ctx);
+#endif
     ctx->obj_thresh_q   = hdr->default_obj_q;
     ctx->nms_iou_pct    = (hdr->default_nms_pct >= 1u && hdr->default_nms_pct <= 99u)
                               ? hdr->default_nms_pct
@@ -700,6 +763,9 @@ int32_t gfx_pro_subject_cnn_detect(ProSubjCnnCtx    *ctx,
         return 0;
     }
 
+#ifdef GFX_SUBJECT_PACKED_BENCH
+    mp.packed = ctx->packed;
+#endif
     mp.weights = (const int8_t  *)(ctx->model_base + SUBJ_OFF_WEIGHTS);
     mp.biases  = (const int32_t *)(ctx->model_base + SUBJ_OFF_BIASES);
     mp.mults   = (const int32_t *)(ctx->model_base + SUBJ_OFF_MULTS);
