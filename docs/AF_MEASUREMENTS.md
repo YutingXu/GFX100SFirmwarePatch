@@ -2,6 +2,8 @@
 
 **Direct AF has a concrete link to lens control.** The two AF updates also changed a rectangle calculation in the tracking code. These are separate observations. A useful XP4 experiment is to track how often a target rectangle gets shifted between sensor sampling and lens measurement, then compare lens position at the time of exposure with the position requested.
 
+The [original GFX100S 2.13 audit](AF_NATIVE_213.md) confirms native time projection, state-dependent adjustments and tracker movement in isolated ARM tests. Measure residual error before adding lead.
+
 ## What Direct AF does
 
 This extends the [initial label inventory](GFX_AF_PORT.md) and [release comparison](AF_RELEASE_DELTAS.md). We inspected the first two decoded AArch64 applications in each of the same six releases. Static control flow on one path supports the following interpretation.

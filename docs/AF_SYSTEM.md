@@ -4,6 +4,8 @@ This guide covers firmware 2.13, the project's installed hooks, and a separate o
 
 Follow the experiments from [subject identity and marker placement](AF_IDENTITY.md) through [phase confidence](AF_PHASE_TRIAL.md) to [GF50 motor prediction](GF50_MOTOR.md). The [newer-body implementation audit](AF_MEASUREMENTS.md) covers Direct AF and tracking changes.
 
+The [original GFX100S 2.13 audit](AF_NATIVE_213.md) confirms native time projection, state-dependent adjustments and tracker movement in isolated ARM tests. Measure residual error before adding lead.
+
 ## What actually runs
 
 [features.py](../features.py) identifies the hooks. All four profiles include the core phase-detection bounds guard. Only **stills** and **full** enable the AF capture group. The group changes selected calculations within the existing tasks. The firmware still schedules the tasks, selects the AF area, decides how to combine measurements, communicates with the lens and releases the shutter. The following is a functional walkthrough. The exact order and timing of proprietary tasks are unresolved.

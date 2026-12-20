@@ -79,3 +79,20 @@ run,request,frame,subject,lens,distance_mm,temperature_c,orientation,aperture,so
 ```
 
 Use a common monotonic clock. For a complete move provide busy and ready transitions and independently measured final position. Leave optical settling blank if no sharpness trace establishes it. Record every cancelled or incomplete request with status `cancelled` or `incomplete` instead of silently dropping it. Such rows break direction history. The tool groups completed moves by conditions, increasing or decreasing commanded position, and reversal status. Positive signed endpoint error means the final position passed the goal in the commanded direction. Endpoint error cannot measure peak overshoot. Report full position time series separately. Neither the schema nor the synthetic tests establish the meaning of any live telemetry field.
+
+## Learning from native movements
+
+The [2.13 audit](AF_NATIVE_213.md) found native time projection and state-dependent offsets. Measure remaining timing error before proposing more lead. The [offline profiler](../tools/af_lens_profile.py) accepts synchronized native requests from any lens with the required evidence. It has no camera interface. The existing GF50 snapshot cannot supply those observations.
+
+Start with the move CSV above and append `body_fw,lens_fw,motion_us,arrival_us`. Use a stable anonymous lens identifier in `lens`, a unique run ID per uninterrupted recording and known firmware versions. Process complete runs in chronological order, once per run. Do not mix captures with different AF modes or clock scales in one cache. Use separate caches for such experiments.
+
+- Record the first independently observed movement as `motion_us`, first verified arrival at the requested position as `arrival_us` and optical stability as `settled_us`. Use the source and request clock for all three. A busy flag cannot establish the start of travel. Ready may precede or follow optical stability.
+- Hold measured distance, temperature, orientation and aperture constant within a comparison. Match command magnitude, direction, lens and both firmware versions exactly. Use repeated short sequences in both directions including same-direction and reversing moves. The first move establishes history. Missing evidence, a missed endpoint or cancellation breaks direction continuity. Overlapping moves require separate analysis.
+- The cache keeps the last 31 accepted samples per group. Medians cover onset delay, average travel speed in position units/ms, settling after arrival and total request-to-optical delay. Reversal delay is the difference in onset medians between matched reversing and steady groups with at least five samples each. A changed run with a reused ID is rejected. Exact replay adds no samples.
+- After five preceding matches, add source age to the median request-to-optical delay to predict time from sampling to optical stability. Decline forecasts beyond the offline motor experiment's 80 ms limit. The report compares signed timing error with a fixed 40 ms reference on the same eligible requests. These are experimental thresholds. Neither estimate is added to native AF. Inspect skipped cases and coverage alongside errors. Assess focus accuracy independently.
+
+```sh
+python3 tools/af_lens_profile.py native.csv --cache profile.json > timing.json
+```
+
+Use a fresh cache for a new trial. [Synthetic tests](../tests/test_af_native_213.py) exercise a 4 ms reversal penalty, held-out timing changes and independent cold starts. These numbers are test inputs. No GF50 timing parameter has been inferred.
