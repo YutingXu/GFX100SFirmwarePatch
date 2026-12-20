@@ -2,7 +2,7 @@
 
 This guide covers firmware 2.13, the project's installed hooks, and a separate offline experiment. A sharp picture needs three things to agree at exposure time. The camera must follow the intended subject in the frame, place the focal plane at its current distance and release the shutter at an appropriate time. A box over a bird establishes only the first of those, and even then it can cover the body while the eye is elsewhere.
 
-See the [lower-compute Bird and eye trials](BIRD_REFINEMENT.md) and the [GF50 predictive motor replay](GF50_MOTOR.md) for the latest experiments.
+Follow the experiments from [subject identity and marker placement](AF_IDENTITY.md) through [phase confidence](AF_PHASE_TRIAL.md) to [GF50 motor prediction](GF50_MOTOR.md). The [newer-body implementation audit](AF_MEASUREMENTS.md) covers Direct AF and tracking changes.
 
 ## What actually runs
 
@@ -46,7 +46,7 @@ At full press, the camera applies the AF-S or AF-C focus/release priority. Relea
 
 ## What the newer bodies tell us
 
-The [six firmware samples](AF_RELEASE_DELTAS.md) include both sides of the GFX100S II 1.10 and GFX100 II 2.30 AF changes. Both pairs already had TSK_DIRECT_AF. Both lost the same 160 bytes of tracking diagnostics. A change to logging alone could explain that result. Neither the implementation of that task nor a portable motor interface has been established. The [platform comparison](GFX_AF_PORT.md) explains the sensor and processor differences. We can test timing and association ideas independently on XP4.
+The [six firmware samples](AF_RELEASE_DELTAS.md) include both sides of the GFX100S II 1.10 and GFX100 II 2.30 AF changes. Both pairs already had TSK_DIRECT_AF. The [implementation audit](AF_MEASUREMENTS.md) traces an interpolation path to lens control on all six releases. Both updates also dropped a conditional rectangle adjustment in the inspected tracking region. Its effect on accuracy is unknown. The [platform comparison](GFX_AF_PORT.md) explains the sensor and processor differences. We can test timing and association ideas independently on XP4.
 
 ## Offline detector and tracker
 

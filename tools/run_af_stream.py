@@ -21,10 +21,12 @@ Input, Reply, Display = (ct.c_uint32 * n for n in (5, 47, 13))
 SOURCES = ["pro_af_stream.c", "pro_af_follow.c", "pro_af_shift.c"]
 
 
-def engine(folder):
+def engine(folder, *, shift_source=None):
     path = folder / "stream.so"
+    sources = [shift_source if shift_source and name == "pro_af_shift.c" else SOURCE.parent/name
+               for name in SOURCES]
     subprocess.run(["clang", "-O3", "-std=c11", "-shared", "-fPIC",
-                    *(SOURCE.parent / x for x in SOURCES), "-o", path], check=True)
+                    "-I", SOURCE.parent, *sources, "-o", path], check=True)
     lib = ct.CDLL(str(path))
     lib.gfx_af_stream_bytes.restype = ct.c_uint32
     step = lib.gfx_af_stream_step
@@ -90,7 +92,7 @@ void replay(AfStream *s, const Event *rows, AfDisplay *out, unsigned n) {
 
 
 def replay(archive, name, predict, step, size, delay, worker=False, *, cropper=None,
-           full_until_lock=False, mode=3, adaptive=False, clip=None):
+           full_until_lock=False, mode=3, adaptive=False, clip=None, search=None):
     from PIL import Image
     state = (ct.c_uint32 * ((size+3)//4))()
     pending, events, timings, trace = {}, [], [], []
@@ -98,6 +100,8 @@ def replay(archive, name, predict, step, size, delay, worker=False, *, cropper=N
                     matches=0, shifted=0, accepted=0)
     if mode not in (3, 4, 5):
         raise ValueError("Expected a selected subject mode")
+    if search is not None and (worker or cropper or adaptive or full_until_lock):
+        raise ValueError("Custom search owns host crop and model selection")
     if worker and (cropper or adaptive):
         raise ValueError("ARM worker consumes full frames")
     source = frames(archive, name) if clip is None else clip
@@ -137,7 +141,11 @@ def replay(archive, name, predict, step, size, delay, worker=False, *, cropper=N
                         detector = cropper(predict, center, fraction)
                 else:
                     detector = cropper(predict, center)
-            boxes = [normalized(p, s) for s, p in detector(image)]
+            if search is not None:
+                results = search(image, now, tap, out[8:] if shown else None)
+            else:
+                results = detector(image)
+            boxes = [normalized(p, s) for s, p in results]
             timings.append((time.perf_counter_ns()-start)/1e6)
             pending[i+delay] = Reply(request, now, mode, *tap, 0, len(boxes),
                                      *(x for box in boxes for x in box))

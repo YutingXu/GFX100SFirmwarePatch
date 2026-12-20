@@ -48,6 +48,20 @@ class MotorTests(unittest.TestCase):
                 replay((ct.c_int32*27)(), events, goals, 56, trial["lead_ms"])
                 self.assertEqual(list(goals), [r[k] for r in trace for k in ("action", "goal")])
 
+    @unittest.skipUnless(shutil.which("clang"), "requires host Clang")
+    def test_adaptive_sweep(self):
+        from tools.af_motor_sweep import sweep
+        report = sweep()
+        self.assertFalse(report["arm_verified"])
+        self.assertFalse(report["motor_calibrated"])
+        self.assertEqual(report["frames"], 10368)
+        self.assertEqual(len(report["trials"]), 108)
+        scores = report["summary"]
+        self.assertEqual(scores["steady"]["adaptive"], scores["steady"]["fixed"])
+        for name in ("hold", "reversals"):
+            self.assertLess(scores[name]["adaptive"], scores[name]["fixed"])
+        self.assertTrue(all(row["peak"] <= 4000 for row in report["trials"]))
+
     def test_snapshot_consistency_and_privacy(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

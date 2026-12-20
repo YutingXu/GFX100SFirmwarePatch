@@ -16,4 +16,9 @@ typedef struct {
  * Call on each heartbeat (including loss). A STOP refers only to our motion. */
 int gfx_af_motor_step(AfMotor *s, uint32_t now_ms, const AfDecision *target,
                       const AfFocus *focus, uint32_t horizon_ms, int32_t *goal);
+/* Experimental alternative. horizon_ms caps the lead. Uses measured motion
+ * consistency, suppresses overshoot and cancels a conflicting busy move.
+ * Use a fresh state when comparing policies. Same measurement contract. */
+int gfx_af_motor_adaptive(AfMotor *s, uint32_t now_ms, const AfDecision *target,
+                          const AfFocus *focus, uint32_t horizon_ms, int32_t *goal);
 #endif

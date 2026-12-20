@@ -13,7 +13,17 @@ from zipfile import ZipFile
 from tools.bench_subject_cnn import DETECTION, Detector, iou
 
 SOURCE = Path(__file__).resolve().parents[1] / "payload/src/pro_af_follow.c"
-SEQUENCES = ("blackswan", "flamingo", "mallard-fly", "mallard-water")
+# DAVIS object numbers are local to a clip. Keep this selection independent of
+# model output. Multiple IDs describe parts of one target, never alternatives.
+TARGETS = {
+    "bird": {"blackswan": (1,), "flamingo": (1,), "mallard-fly": (1,), "mallard-water": (1,)},
+    "animal": {"bear": (1,), "dog": (1,), "cows": (1,), "elephant": (1,),
+               "sheep": (1,), "dogs-jump": (1,)},
+    "vehicle": {"car-roundabout": (1,), "car-shadow": (1,), "car-turn": (1,),
+                "train": (1, 2, 3, 4), "drift-straight": (1,), "classic-car": (3,)},
+}
+TARGET_IDS = {name: ids for clips in TARGETS.values() for name, ids in clips.items()}
+SEQUENCES = tuple(TARGETS["bird"])
 LOCKED, COAST = 2, 3
 Track, Frame, Decision = (ct.c_int32 * n for n in (13, 46, 8))
 
@@ -28,9 +38,13 @@ def controller():
     return follow
 
 
-def frames(archive, name, *, color=False):
+def labeled_frames(archive, name, *, color=False):
+    """Yield (sample, mask) so the scorer can keep pixel labels outside inference."""
     import numpy as np
     from PIL import Image
+    if name not in TARGET_IDS:
+        raise ValueError(f"No audited DAVIS target for {name}")
+    ids = TARGET_IDS[name]
     keys = sorted(k for k in archive.namelist()
                   if k.startswith(f"DAVIS/Annotations/480p/{name}/") and k.endswith(".png"))
     if not keys:
@@ -38,7 +52,10 @@ def frames(archive, name, *, color=False):
     for key in keys:
         with Image.open(io.BytesIO(archive.read(key))) as im:
             mask = np.asarray(im)
-        y, x = np.where(mask == 1)
+        if mask.ndim != 2:
+            raise ValueError(f"Expected indexed object IDs in {key}")
+        selected = (mask == ids[0]) if len(ids) == 1 else np.isin(mask, ids)
+        y, x = np.where(selected)
         if not len(x):
             raise ValueError(f"Missing target in {key}")
         h, w = mask.shape
@@ -51,7 +68,14 @@ def frames(archive, name, *, color=False):
             if im.size != (w, h):
                 raise ValueError(f"Mask size mismatch in {key}")
             sample = truth, np.asarray(im.convert("L"))
-            yield (*sample, im.convert("RGB")) if color else sample
+            if color:
+                sample = (*sample, im.convert("RGB"))
+            yield sample, mask
+
+
+def frames(archive, name, *, color=False):
+    for sample, _ in labeled_frames(archive, name, color=color):
+        yield sample
 
 
 def detect(model, image, point, crop):

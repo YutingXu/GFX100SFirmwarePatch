@@ -41,8 +41,41 @@ python3 -m unittest discover -s tests -p 'test_af_motor.py' -v
 python3 -m tools.bench_af_motor tests/fixtures/af_motor.json /path/to/gfx100s_af_bench
 ```
 
+## Adaptive lead and overshoot experiment
+
+The optional offline entry `gfx_af_motor_adaptive` keeps the same timing, identity and travel checks. It estimates speed from the latest two intervals. Both changes must exceed the deadband, fit within one move and agree in direction. Limit the requested horizon to the latest interval and multiply by the slower speed divided by the faster speed. During deceleration, scale again by the ratio of projected next speed to current speed, dropping prediction when the trend would reverse. Limit the total projection including observation age to one interval. A fresh measurement more than one deadband behind an outstanding busy move cancels it and clears history. Existing fixed-lead callers keep their original behavior.
+
+The [closed-loop sweep](../tools/af_motor_sweep.py) uses a separate deterministic plant to isolate the controller. All 108 trials start at 2,000 and run 96 samples, 40 ms apart. The simulated lens moves at 2, 8 or 40 units/ms. A second profile at each speed ramps up and down over up to 8 ms per side, adds a direction-change delay equivalent to 8 units of travel and remains busy for 8 ms at the endpoint. Both assume instantaneous stops. The host feeds fresh position and signed error into C, advances the lens in 1 ms increments between samples and checks each request against travel, step and busy limits. The target is already associated except during scripted loss. The ARM runner independently replayed the resulting inputs and matched all **10,368 actions and goals**. The plant runs on the host.
+
+| Synthetic trajectory | Zero lead | Fixed 40 ms | Adaptive up to 40 ms |
+|---|---:|---:|---:|
+| Constant approach then hold | 16.67 | 0.83 | 0.83 |
+| Abrupt reversals every 24 frames | 42.64 | 13.23 | 12.00 |
+| Sinusoidal motion | 36.71 | 10.76 | 11.29 |
+| Two decelerating approaches | 21.22 | 9.19 | 9.46 |
+| Depth jumps and three lost frames | 116.54 | 116.54 | 114.70 |
+| Stationary with seeded ±8 measurement noise | 4.94 | 6.85 | 5.12 |
+
+Each cell is mean absolute pre-command error in simulator units across six speed/profile combinations. Adaptive lead reduces average error on the abrupt trajectory, but the first three frames after each reversal still average **75.28** against **76.31** fixed and **53.48** with zero lead. Neither predictor can anticipate an arbitrary reversal. The adaptive policy also trails fixed lead during smooth motion and braking. On the stationary trial the adaptive run issued 32 moves against 41 fixed, still enough to warrant testing better noise rejection. Keep both policies for comparison.
+
+```sh
+python3 -m tools.af_motor_sweep --runner /path/to/gfx100s_af_bench > motor-sweep.json
+```
+
+Omit `--runner` to run the host checks alone. These simulated dynamics do not establish any GF50 velocity, backlash, stop delay, distance map or settling time. The sweep assumes zero measurement age. Delayed, correlated phase noise, real lens acknowledgements and the influence of temperature, orientation, aperture and focus distance require synchronized camera traces. Measure time to best optical focus and residual overshoot separately at each condition.
+
 ## Physical validation
 
 The 80 ms timeout is evaluated on the next heartbeat. A physical system would also need an independent watchdog, explicit motor ownership, error acknowledgement and lens-swap handling. A control adapter must never use a predicted display rectangle as depth evidence.
 
 For a useful next capture, record monotonic timestamps during native AF at several measured distances in both directions. Include source-frame ID, region and target ID, phase confidence and signed error, commanded position, measured position before and after travel, ready/busy and completion status, cancellation, exposure time and measured sharpness. Capture repeats, reversals and stationary holds. A synchronized trace can distinguish a command echo from measured position, separate travel from settling and quantify the effect of forecast horizons. Retain the native driver until those relationships are established.
+
+### Summarizing native moves
+
+[The lens trace reader](../tools/af_lens_trace.py) accepts a chronological CSV of isolated native moves. Run `python3 -m tools.af_lens_trace native.csv`. Use one row per request, one camera session per run and a local lens alias. Keep the original feedback samples for review. Required header follows.
+
+```csv
+run,request,frame,subject,lens,distance_mm,temperature_c,orientation,aperture,source_us,request_us,busy_us,ready_us,settled_us,start_pos,goal_pos,measured_pos,status
+```
+
+Use a common monotonic clock. For a complete move provide busy and ready transitions and independently measured final position. Leave optical settling blank if no sharpness trace establishes it. Record every cancelled or incomplete request with status `cancelled` or `incomplete` instead of silently dropping it. Such rows break direction history. The tool groups completed moves by conditions, increasing or decreasing commanded position, and reversal status. Positive signed endpoint error means the final position passed the goal in the commanded direction. Endpoint error cannot measure peak overshoot. Report full position time series separately. Neither the schema nor the synthetic tests establish the meaning of any live telemetry field.

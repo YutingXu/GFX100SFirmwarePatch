@@ -1,6 +1,6 @@
 # Choosing a detector for each AF mode
 
-These trials compare three separate host detectors. The [compact ARM worker](AF_SYSTEM.md) uses different, much smaller GSCS weights. The ONNX results below cannot predict its accuracy or latency. Neither experiment changes camera AF.
+These trials compare three separate host detectors. The [compact ARM worker](AF_SYSTEM.md) uses different, much smaller GSCS weights. The ONNX results below cannot predict its accuracy or latency. Neither experiment changes camera AF. The [next comparison](AF_IDENTITY.md) tests confidence, identity and compute reuse on these models.
 
 ## Cost and training
 
@@ -41,18 +41,18 @@ The [evaluation](../tools/eval_af_students.py) uses 4,952 VOC 2007 test photos, 
 | Animal 192 | Student | Levels | 1362 / 1935 | 268 | 39 / 3713 | 201 | 316 | 232 |
 | Animal 320 | Teacher | Single 0.45 | 1435 / 1935 | 130 | 44 / 3713 | 338 | 331 | 330 |
 | Vehicle 128 | Base | Single 0.42 | 1075 / 2523 | 123 | 34 / 3542 | 190 | 191 | 190 |
-| Vehicle 128 | Student | Single 0.29 | 995 / 2523 | 91 | 28 / 3542 | 189 | 189 | 190 |
+| Vehicle 128 | Student | Single 0.29 | 995 / 2523 | 91 | 28 / 3542 | 189 | 190 | 190 |
 | Vehicle 128 | Base | Levels | 1126 / 2523 | 199 | 50 / 3542 | 184 | 200 | 184 |
-| Vehicle 128 | Student | Levels | 1098 / 2523 | 162 | 41 / 3542 | 183 | 186 | 184 |
-| Vehicle 192 | Base | Single 0.48 | 1259 / 2523 | 80 | 25 / 3542 | 184 | 146 | 172 |
-| Vehicle 192 | Student | Single 0.36 | 1208 / 2523 | 82 | 25 / 3542 | 183 | 140 | 177 |
-| Vehicle 192 | Base | Levels | 1373 / 2523 | 279 | 54 / 3542 | 190 | 140 | 186 |
-| Vehicle 192 | Student | Levels | 1382 / 2523 | 356 | 51 / 3542 | 163 | 105 | 157 |
-| Vehicle 320 | Teacher | Single 0.50 | 1428 / 2523 | 81 | 26 / 3542 | 147 | 89 | 129 |
+| Vehicle 128 | Student | Levels | 1098 / 2523 | 162 | 41 / 3542 | 183 | 187 | 184 |
+| Vehicle 192 | Base | Single 0.48 | 1259 / 2523 | 80 | 25 / 3542 | 225 | 146 | 213 |
+| Vehicle 192 | Student | Single 0.36 | 1208 / 2523 | 82 | 25 / 3542 | 224 | 206 | 218 |
+| Vehicle 192 | Base | Levels | 1373 / 2523 | 279 | 54 / 3542 | 202 | 140 | 198 |
+| Vehicle 192 | Student | Levels | 1382 / 2523 | 356 | 51 / 3542 | 181 | 105 | 175 |
+| Vehicle 320 | Teacher | Single 0.50 | 1428 / 2523 | 81 | 26 / 3542 | 222 | 89 | 204 |
 
 ## Video and false markers
 
-The final three columns count correct markers across 280 Bird, 460 Animal and 388 Vehicle frames. The [replay](../tools/replay_af_students.py) uses 4, 6 and 6 DAVIS clips respectively. Only the initial tap uses the center of the first labeled target. The scorer compares each displayed rectangle with the bounding box of mask 1 at IoU ≥ 0.5. Frames are correlated and the initial tap is favorable. The score measures localization, with no lens or sharpness measurement.
+The final three columns count correct markers across 280 Bird, 460 Animal and 388 Vehicle frames. The [replay](../tools/replay_af_students.py) uses 4, 6 and 6 DAVIS clips respectively. Only the initial tap uses the center of the first labeled target. The scorer compares each displayed rectangle with the bounding box of the [audited target IDs](AF_TARGETS.md) at IoU ≥ 0.5. Frames are correlated and the initial tap is favorable. The score measures localization, with no lens or sharpness measurement.
 
 Each request gets one detector call. Full uses the whole image. Crop takes half of each axis around the marker or initial tap. Adaptive searches the whole frame until a marker appears, then uses twice its larger normalized side, clipped to 50–100%. All three use 40 ms frames, at least 120 ms between requests and an assumed 80 ms delivery delay. With host detections, the emulated ARM tracker reproduced the display outputs byte for byte.
 

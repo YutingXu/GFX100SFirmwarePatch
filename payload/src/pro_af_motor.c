@@ -20,8 +20,33 @@ static int cancel(AfMotor *s) {
     return gfx_af_drive(&s->drive, 0, 0, 0);
 }
 
-int gfx_af_motor_step(AfMotor *s, uint32_t now, const AfDecision *t,
-                      const AfFocus *f, uint32_t horizon, int32_t *goal) {
+static int magnitude(int x) { return x < 0 ? -x : x; }
+
+/* Both observed velocities have the same sign. Compare their magnitudes
+ * without division. Cross-products are bounded by 65535*80. */
+static int adaptive_lead(const AfMotor *s, const AfFocus *f, int delta,
+                         int dt, int horizon, int age) {
+    int latest = magnitude(delta);
+    int previous = magnitude(s->delta);
+    if (latest <= f->deadband || previous <= f->deadband ||
+        latest > f->max_step || previous > f->max_step) return 0;
+    int v = latest*s->dt, prev = previous*dt;
+    int change = magnitude(v-prev);
+    /* Shorten the lead as speed changes. During braking a linear speed
+     * extrapolation reaching zero or reversing rules out a forecast. */
+    int scale = v > prev ? v : prev;
+    int lead = bound(horizon, 0, dt)*(scale-change)/scale;
+    if (v < prev) {
+        if (change >= v) return 0;
+        lead = lead*(v-change)/v;
+    }
+    /* Limit total extrapolation to one observation interval. */
+    int ahead = latest*bound(age+lead, 0, dt)/dt;
+    return delta < 0 ? -ahead : ahead;
+}
+
+static int step(AfMotor *s, uint32_t now, const AfDecision *t,
+                const AfFocus *f, uint32_t horizon, int32_t *goal, int adaptive) {
     if (!s) return AF_NO_MOVE;
     uint32_t gap = now-s->last_tick;
     if (s->have_tick && gap > 0x7fffffffu) return cancel(s);
@@ -42,6 +67,11 @@ int gfx_af_motor_step(AfMotor *s, uint32_t now, const AfDecision *t,
         if (f->confirmed) return gfx_af_drive(&s->drive, t, f, goal);
         return AF_NO_MOVE;
     }
+    /* Only interrupt a pending command this instance issued. A fresh
+     * measured plane behind a busy lens overrides any extrapolation. */
+    if (adaptive && s->drive.moving && !f->ready &&
+        s->drive.direction*f->error < -f->deadband)
+        return cancel(s);
     int measured = f->position+f->error;
     uint32_t dt = f->ms-s->seen_ms;
     int prediction = 0;
@@ -50,9 +80,14 @@ int gfx_af_motor_step(AfMotor *s, uint32_t now, const AfDecision *t,
         /* Require two consecutive changes in the same direction. Bound the
          * displacement to one move, and suppress it at direction changes. */
         if (s->dt && ((delta > 0 && s->delta > 0) || (delta < 0 && s->delta < 0))) {
-            int lead = (int)(horizon+(now-f->ms));
-            prediction = bound((delta+s->delta)*lead/((int)dt+s->dt),
-                               -f->max_step, f->max_step);
+            if (adaptive) {
+                prediction = adaptive_lead(s, f, delta, (int)dt, (int)horizon,
+                                           (int)(now-f->ms));
+            } else {
+                int lead = (int)(horizon+(now-f->ms));
+                prediction = bound((delta+s->delta)*lead/((int)dt+s->dt),
+                                   -f->max_step, f->max_step);
+            }
         }
         s->delta = delta;
         s->dt = (int)dt;
@@ -67,4 +102,14 @@ int gfx_af_motor_step(AfMotor *s, uint32_t now, const AfDecision *t,
     if (!sample.confirmed && prediction)
         sample.error = bound(measured+prediction, f->lo, f->hi)-f->position;
     return gfx_af_drive(&s->drive, t, &sample, goal);
+}
+
+int gfx_af_motor_step(AfMotor *s, uint32_t now, const AfDecision *t,
+                      const AfFocus *f, uint32_t horizon, int32_t *goal) {
+    return step(s, now, t, f, horizon, goal, 0);
+}
+
+int gfx_af_motor_adaptive(AfMotor *s, uint32_t now, const AfDecision *t,
+                          const AfFocus *f, uint32_t horizon, int32_t *goal) {
+    return step(s, now, t, f, horizon, goal, 1);
 }

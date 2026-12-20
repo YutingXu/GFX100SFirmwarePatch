@@ -41,7 +41,7 @@ FujiMod's GFX100S profile routes a simulated GF63 through SPI0. The lens model a
 
 ## What does TSK_DIRECT_AF do?
 
-Its exact role is unresolved. Both newer packages have a distinct task label alongside the phase AF labels. Both also contain a lower-case `directaf` string in a separate component, alongside `hist` and `gzei`. The corresponding three task names occur in the first component. That pattern is consistent with separate named services. Neither order nor proximity establishes scheduling, data flow, priority, a motor command, or a neural network. The similarly named direct focus icons already exist on the original camera.
+A [subsequent implementation audit](AF_MEASUREMENTS.md) traced a timed interpolation path to the lens task. Which modes use it remains unresolved. The initial evidence below comes from labels alone. Both newer packages have a distinct task label alongside the phase AF labels. Both also contain a lower-case `directaf` string in a separate component, alongside `hist` and `gzei`. The corresponding three task names occur in the first component. That pattern is consistent with separate named services. Neither order nor proximity establishes scheduling, data flow, priority, a motor command, or a neural network. The similarly named direct focus icons already exist on the original camera.
 
 The initial twelve-name comparison used a narrow AF and lens filter. A second pass compared complete printable identifiers, including AI and subject names. Both newer packages contain the following additional evidence absent from the original 2.13 RAM sample.
 

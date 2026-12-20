@@ -15,7 +15,46 @@ static int issue(uint32_t now, uint32_t sample, int position, int error) {
     return gfx_af_motor_step(&motor, now, &observation, &phase, 40, &goal);
 }
 
+static int adaptive(uint32_t ms, int position, int plane) {
+    observation.ms = phase.ms = ms;
+    phase.position = position;
+    phase.error = plane-position;
+    goal = -1;
+    return gfx_af_motor_adaptive(&motor, ms, &observation, &phase, 40, &goal);
+}
+
+static void check_adaptive(void) {
+    /* Full lead on a steady track. Shorten it during gradual braking,
+     * suppress it for sudden deceleration and require reverse confirmation. */
+    assert(adaptive(0, 1000, 1040) == AF_MOVE && goal == 1040);
+    assert(adaptive(40, 1040, 1080) == AF_MOVE && goal == 1080);
+    assert(adaptive(80, 1080, 1120) == AF_MOVE && goal == 1160);
+    assert(adaptive(120, 1160, 1150) == AF_MOVE && goal == 1165);
+    assert(adaptive(160, 1165, 1160) == AF_NO_MOVE && goal == -1);
+    assert(adaptive(200, 1165, 1120) == AF_MOVE && goal == 1120);
+    phase.ready = 0;
+    assert(adaptive(240, 1150, 1180) == AF_STOP && goal == -1);
+    assert(adaptive(240, 1150, 1180) == AF_NO_MOVE);
+    assert(adaptive(280, 1150, 1220) == AF_NO_MOVE);
+    phase.ready = 1;
+    assert(adaptive(320, 1150, 1260) == AF_MOVE && goal == 1260);
+    assert(adaptive(401, 1260, 1300) == AF_STOP);
+    motor = (AfMotor){0};
+
+    /* Maximum travel, long observation interval and speed-product bounds. */
+    AfFocus saved = phase;
+    phase.lo = -32768;
+    phase.hi = 32767;
+    phase.max_step = 65535;
+    assert(adaptive(0, -32768, -32768) == AF_NO_MOVE);
+    assert(adaptive(80, -32768, -1) == AF_MOVE && goal == -1);
+    assert(adaptive(160, -1, 32766) == AF_MOVE && goal == 32767);
+    phase = saved;
+    motor = (AfMotor){0};
+}
+
 int main(void) {
+    check_adaptive();
     assert(issue(0, 0, 1000, 40) == AF_MOVE && goal == 1040);
     assert(issue(40, 40, 1040, 40) == AF_MOVE && goal == 1080);
     assert(issue(80, 80, 1080, 40) == AF_MOVE && goal == 1160);

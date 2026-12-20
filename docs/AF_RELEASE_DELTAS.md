@@ -2,6 +2,8 @@
 
 **The updates did not introduce the Direct AF task.** We compared the two AF releases with their immediate predecessors and a later release per body. Both pairs dropped an identical group of tracker diagnostics. This is evidence about the tracking subsystem worth investigating. It does not establish a new tracking equation or identify a specific change in lens control.
 
+The [follow-up audit](AF_MEASUREMENTS.md) found a shared change to executable rectangle handling and traced a Direct AF message path to the lens task. See [the motion replay](AF_IDENTITY.md) for a separate test of coordinate correction.
+
 ## Package evidence
 
 The [GFX100S II release history](https://www.fujifilm-x.com/global/support/download/firmware/cameras/gfx100s-ii/) lists a single AF revision for 1.10. The [GFX100 II history](https://www.fujifilm-x.com/global/support/download/firmware/cameras/gfx100-ii/) also lists movie features, timecode changes and a manual-focus fix in 2.30. Compare changes shared by both bodies first. The two releases could still share unrelated build changes.
@@ -24,7 +26,7 @@ Only the fourth component on the S II was byte-identical across its pair. In tha
 
 ### What changed together
 
-- Across all six releases, 17 selected AF, AI, subject, face, tracking and lens task names in the first component stayed the same. They include `TSK_DIRECT_AF`, `TSK_PHASE_AF`, `TSK_CHASE`, `TSK_SUBJHIST` and `TSK_AIPROC`. The task could have changed internally. Its function and runtime relationships remain unverified.
+- Across all six releases, 17 selected AF, AI, subject, face, tracking and lens task names in the first component stayed the same. They include `TSK_DIRECT_AF`, `TSK_PHASE_AF`, `TSK_CHASE`, `TSK_SUBJHIST` and `TSK_AIPROC`. The task could have changed internally. The initial string comparison could not establish its function.
 - In the second component the diagnostic region from the first `AiOutDebug` through `directaf` inclusive spans 1,343 bytes. It is byte-identical across all six files. That comparison covers diagnostic text, not detector weights or executable behavior.
 - A different region between the start of `CHASE_POSITION_X(` and the start of `CHASE_INIT_TRACKER_StartTime:` was identical between the two earlier releases at 337 bytes. Both updates keep exactly the first 177 bytes, removing the same 160 bytes containing `chaseSetChaseInfoPrm`, `ChaseDate`, `ShiftData` and two pairs of center-coordinate labels. The following 9,695 bytes match within each pair. The 177-byte version persists in both later releases.
 - Removing a log statement could produce this evidence even if its calculation survived unchanged. The finding motivates a test of the time between a target measurement and the displayed position. It does not prove that Fujifilm uses the method tested here.
