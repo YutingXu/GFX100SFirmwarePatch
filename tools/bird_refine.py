@@ -12,11 +12,13 @@ from tools.bird_reference import photos
 from tools.run_af_stream import engine, replay, static_controls, SEQUENCES
 
 
-def local_search(model, point):
-    """Search a half-width by half-height region around a normalized AF point."""
+def local_search(model, point, fraction=.5):
+    """Search a fraction of both axes around a normalized AF point."""
+    if not 0 < fraction <= 1:
+        raise ValueError("Invalid crop fraction")
     def detect(im):
         w, h = im.size
-        cw, ch = max(1, w//2), max(1, h//2)
+        cw, ch = max(1, int(w*fraction)), max(1, int(h*fraction))
         x = min(w-cw, max(0, round(w*point[0]-cw/2)))
         y = min(h-ch, max(0, round(h*point[1]-ch/2)))
         local = im.crop((x, y, x+cw, y+ch))

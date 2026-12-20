@@ -1,25 +1,25 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Distill the 320 Bird reference into the class filters of a lower resolution graph."""
+"""Distill the selected 320 reference into lower-resolution classification filters."""
 import argparse
 from pathlib import Path
 
 import numpy as np
 import onnx
-from onnx import numpy_helper as nh, helper
+from onnx import numpy_helper as nh
 import onnxruntime as ort
 from PIL import Image
 
-from tools.af_specialize import STRIDES, REFERENCE, conv_macs
+from tools.af_specialize import CLASSES, STRIDES, REFERENCE, conv_macs
 from tools.bird_coco import selections
-from tools.bench_subject_cnn import voc_labels
+from tools.bench_subject_cnn import MODES, voc_labels
 
 
-def resize_graph(model, side):
+def resize_graph(model, side, mode="bird"):
     if side not in (128, 192):
         raise ValueError("Unsupported input side")
     meta = {p.key: p.value for p in model.metadata_props}
-    if meta.get("subject") != "bird" or meta.get("base_sha256") != REFERENCE:
-        raise ValueError("Expected the 320 Bird reference")
+    if mode not in CLASSES or meta.get("subject") != mode or meta.get("base_sha256") != REFERENCE:
+        raise ValueError(f"Expected the 320 {mode} reference")
     graph = model.graph
     for info, stride in zip([graph.input[0], *graph.output], [1, *STRIDES], strict=True):
         for dim in info.type.tensor_type.shape.dim[2:]:
@@ -58,37 +58,64 @@ def session(model, features=False):
     return run
 
 
-def transfer(teacher, student, paths):
-    """Fit regularized residual logits at active sites. Preserve all localization filters."""
+def transfer(teacher, student, paths, mode="bird"):
+    """Fit independent class residuals with bounded memory. Freeze all box filters."""
+    for net in (teacher, student):
+        if {v.key: v.value for v in net.metadata_props}.get("subject") != mode:
+            raise ValueError("Mismatched subject for transfer")
     large, small = session(teacher), session(student, True)
-    data = [[] for _ in STRIDES]
+    init = {v.name: v for v in student.graph.initializer}
+    stats = {}
+    classes = len(CLASSES[mode])
     for path in paths:
         with Image.open(path) as src:
             im = src.convert("RGB")
         ref, low = large(im), small(im)
-        for i in range(4):
-            logits = low[i][0, 0]
-            # Larger input puts a given object on a coarser pyramid level.
-            target = np.maximum.reduce([np.asarray(Image.fromarray(out[0, 0]).resize(
-                logits.shape, Image.Resampling.BILINEAR)) for out in ref[i:i+2]])
-            keep = np.maximum(logits, target) > -4.
-            if keep.any():
+        for i in range(len(STRIDES)):
+            # Each class has different active locations. Do not collapse the group.
+            for cls in range(classes):
+                logits = low[i][0, cls]
+                maps = [out[0, cls] for out in ref[i:i+2]]
+                if logits.max() <= -4 and all(x.max() <= -4 for x in maps):
+                    continue
+                target = np.maximum.reduce([np.asarray(Image.fromarray(x).resize(
+                    logits.shape, Image.Resampling.BILINEAR)) for x in maps])
+                keep = np.maximum(logits, target) > -4
+                if not keep.any():
+                    continue
                 x = low[i+4][0].transpose(1, 2, 0)[keep]
-                data[i].append(np.column_stack((x, np.ones(len(x)), logits[keep], target[keep])))
-    init = {v.name: v for v in student.graph.initializer}
-    for i, rows in enumerate(data):
-        if not rows:
-            continue
-        samples = np.concatenate(rows)
-        x = samples[:, :-2]
-        residual = np.clip(samples[:, -1]-samples[:, -2], -2, 2)
-        delta = np.linalg.solve(x.T@x+len(x)*.05*np.eye(x.shape[1]), x.T@residual)
+                x = np.column_stack((x, np.ones(len(x))))
+                residual = np.clip(target[keep]-logits[keep], -2, 2)
+                if (i, cls) not in stats:
+                    dim = x.shape[1]
+                    stats[i, cls] = [np.zeros((dim, dim)), np.zeros(dim), 0]
+                entry = stats[i, cls]
+                entry[0] += x.T@x
+                entry[1] += x.T@residual
+                entry[2] += len(x)
+    if not stats:
+        raise ValueError("No active training sites")
+    for (i, cls), (gram, rhs, count) in stats.items():
+        delta = np.linalg.solve(gram + count*.05*np.eye(len(rhs)), rhs)
         for k, values in (("weight", delta[:-1]), ("bias", delta[-1:])):
             v = init[f"head.gfl_cls.{i}.{k}"]
             a = nh.to_array(v).copy()
-            a[0:1] += .5*values.reshape(a[0:1].shape)
+            a[cls:cls+1] += .5*values.reshape(a[cls:cls+1].shape)
             v.CopyFrom(nh.from_array(a, v.name))
     onnx.checker.check_model(student)
+    return [[stats[i, cls][2] if (i, cls) in stats else 0 for cls in range(classes)]
+            for i in range(len(STRIDES))]
+
+
+def voc_training_images(voc, voc12, mode):
+    for root in (voc, voc12):
+        ids = (root/"ImageSets/Main/train.txt").read_text().split()
+        if not ids or len(ids) != len(set(ids)):
+            raise ValueError("Expected unique training IDs")
+        for key in ids:
+            if root == voc or any(cls in MODES[mode][1] for cls, _ in
+                                  voc_labels(root/"Annotations"/f"{key}.xml")):
+                yield root/"JPEGImages"/f"{key}.jpg"
 
 
 def training_images(coco, coco128, voc):
@@ -102,16 +129,26 @@ def training_images(coco, coco128, voc):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for field in ("reference", "coco", "coco128", "voc", "out"):
+    parser.add_argument("--mode", choices=MODES, default="bird")
+    for field in ("coco", "coco128", "voc12"):
+        parser.add_argument("--"+field, type=Path)
+    for field in ("reference", "voc", "out"):
         parser.add_argument("--"+field, type=Path, required=True)
     parser.add_argument("--side", type=int, default=128)
     args = parser.parse_args()
+    if args.mode == "bird":
+        if not args.coco or not args.coco128:
+            parser.error("Bird requires --coco and --coco128")
+        paths = list(training_images(args.coco, args.coco128, args.voc))
+    else:
+        if not args.voc12:
+            parser.error("Animal and Vehicle require --voc12")
+        paths = list(voc_training_images(args.voc, args.voc12, args.mode))
     args.out.mkdir(exist_ok=False)
     teacher = onnx.load(args.reference)
-    student = resize_graph(onnx.load(args.reference), args.side)
+    student = resize_graph(onnx.load(args.reference), args.side, args.mode)
     onnx.save(student, args.out/"baseline.onnx")
     print("Conv MACs", conv_macs(student.SerializeToString()), flush=True)
-    paths = list(training_images(args.coco, args.coco128, args.voc))
     print("Training images", len(paths), flush=True)
-    transfer(teacher, student, paths)
+    print("Active sites per scale and class", transfer(teacher, student, paths, args.mode))
     onnx.save(student, args.out/"student.onnx")

@@ -84,17 +84,21 @@ On 500 VOC test scenes without bird labels we held each image stationary, repeat
 
 ### ARMv7 compute budget
 
+For the 128 and 192 pixel detector trials, see [specialist distillation and tracking](AF_OPTIMIZATION.md). Those graphs run on the host. The measurements below use the separate compact GSCS models.
+
 The packed kernel uses 22,496 more bytes in the worker context. At load time it expands signed filter pairs and interleaves four output filters. During a 1 × 1 convolution it packs each activation vector once per position and reuses it across filters. SMLAD accumulates two signed products into a 32-bit sum. The odd five-channel output head keeps its original implementation. The frame ring and tracking state occupy another 196,736 bytes. The compact model takes 14,960 bytes and activation scratch takes 27,648 bytes. Additional memory bandwidth and cache pressure are unmeasured.
 
-Both ARM variants use the same Cortex-A7 -O3 build with NEON disabled. The comparison checks output head bytes and returned detections against host C on 126 labeled COCO128 images per mode. Loading increases from 343,815 to 372,593 guest instructions per bind. The model stays resident across frames.
+All three ARM builds target Cortex-A7 at -O3 with NEON disabled. On 126 COCO128 images per mode the output head bytes and returned detections matched host C. Binding now takes 372,721 guest instructions, up from 372,593 with pointwise packing alone. The model stays resident across frames.
 
-| Mean guest instructions per inference | Unpacked | Packed |
-|---|---:|---:|
-| Bird V3 | 5,069,980 | 4,386,489 |
-| Animal | 5,003,785 | 4,311,959 |
-| Vehicle | 4,961,707 | 4,268,515 |
+| Mean guest instructions per inference | Unpacked | Pointwise packing | Optimized | Saved vs pointwise packing |
+|---|---:|---:|---:|---:|
+| Bird V3 | 5,069,980 | 4,386,489 | 3,550,889 | 19.05% |
+| Animal | 5,003,785 | 4,311,959 | 3,513,571 | 18.52% |
+| Vehicle | 4,961,707 | 4,268,515 | 3,498,080 | 18.05% |
 
-At the chosen cadence Bird averages about 36.6 million detector instructions per second of stream time. Fitting one invocation inside 80 ms requires about 54.8 million per second while active, before frame preparation, queueing and handoff. In the separate reference replay the ARM stream alone consumed 29,799,496 guest instructions across 280 frames, about 106,427 per frame. That figure excludes host recognition. The compact replay executed the full C worker and stream in the ARM runner at the default simulated delay. Both produced byte-identical display outputs to their respective host runs. The runner consumes preprocessed input. Instruction counts cannot determine physical throughput.
+The optimized benchmark also packs eight of nine stem taps in the existing filter buffer, reuses depthwise boundary checks across channels, unrolls the pointwise loop and uses the high product word for eligible rectified outputs. The packed ARM context remains 22,516 bytes. The normal payload excludes these changes.
+
+At the chosen cadence Bird averages about 29.6 million detector instructions per second of stream time. Fitting one invocation inside 80 ms requires about 44.4 million per second while active, before frame preparation, queueing and handoff. In the separate reference replay the ARM stream alone consumed 29,799,496 guest instructions across 280 frames, about 106,427 per frame. That figure excludes host recognition. The compact replay executed the full C worker and stream in the ARM runner at the default simulated delay. Both produced byte-identical display outputs to their respective host runs. The runner consumes preprocessed input. Instruction counts cannot determine physical throughput.
 
 ## Reproduce
 

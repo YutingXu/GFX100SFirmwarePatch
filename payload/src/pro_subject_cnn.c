@@ -107,6 +107,18 @@ static inline int8_t requant_i32_to_i8(int32_t acc,
                                        int32_t mult_q31,
                                        uint8_t shift,
                                        uint32_t relu) {
+#ifdef GFX_SUBJECT_PACKED_BENCH
+    /* A right shift of 31+s, s>=2, rounds at bit 30+s in the high
+     * word. The low product word then cannot affect the output. */
+    int32_t total;
+    if (relu && shift >= 2u && !__builtin_add_overflow(acc, bias, &total)) {
+        int32_t hi = (int32_t)(((int64_t)total * mult_q31) >> 32);
+        if (hi < 0) return 0;
+        unsigned s = shift > 30u ? 30u : shift;
+        uint32_t rounded = ((uint32_t)hi + (1u << (s-2))) >> (s-1);
+        return (int8_t)(rounded > 127 ? 127 : rounded);
+    }
+#endif
     int64_t sum = (int64_t)acc + (int64_t)bias;
     int64_t prod = sum * (int64_t)mult_q31;
     uint32_t total_shift = 31u + (uint32_t)((shift <= 30u) ? shift : 30u);
@@ -274,6 +286,39 @@ typedef struct ModelPtrs {
 #endif
 } ModelPtrs;
 
+#ifdef GFX_SUBJECT_PACKED_BENCH
+static uint32_t pack_pair(const int8_t *x) {
+    return (uint16_t)x[0] | ((uint32_t)(uint16_t)x[1] << 16);
+}
+
+static void pack_filters(ProSubjCnnCtx *ctx) {
+    /* Eight stem filters. The first eight taps fit in four words per
+     * channel, within the unused stem slice of the existing packed array. */
+    const int8_t *stem = (const int8_t *)(ctx->model_base + SUBJ_OFF_WEIGHTS);
+    for (unsigned c = 0; c < 8; ++c)
+        for (unsigned i = 0; i < 4; ++i)
+            ctx->packed[4*c+i] = pack_pair(stem + 9*c + 2*i);
+    for (unsigned id = L_DS1_PW; id <= L_DS5_PW; id += 2) {
+        const LayerDesc *ld = k_layers + id;
+        const int8_t *src = (const int8_t *)(ctx->model_base + SUBJ_OFF_WEIGHTS + ld->w_off);
+        uint32_t *dst = ctx->packed + ld->w_off/2;
+        for (unsigned c = 0; c < ld->out_c; c += 4)
+            for (unsigned i = 0; i < ld->in_c; i += 2)
+                for (unsigned j = c; j < c+4; ++j)
+                    *dst++ = pack_pair(src+j*ld->in_c+i);
+    }
+}
+
+static inline int32_t dot_pair(uint32_t a, uint32_t b, int32_t acc) {
+#if defined(__arm__) && defined(__ARM_FEATURE_DSP)
+    return __builtin_arm_smlad(a, b, acc);
+#else
+    return acc + (int16_t)a*(int16_t)b + (int16_t)(a>>16)*(int16_t)(b>>16);
+#endif
+}
+
+#endif
+
 static void conv3x3_s2_stem(const int8_t    *in_img,
                             int8_t          *out,
                             const ModelPtrs *mp) {
@@ -305,13 +350,26 @@ static void conv3x3_s2_stem(const int8_t    *in_img,
                 }
             }
 
+#ifdef GFX_SUBJECT_PACKED_BENCH
+            const uint32_t a = pack_pair(patch), b = pack_pair(patch+2);
+            const uint32_t d = pack_pair(patch+4), e = pack_pair(patch+6);
+#endif
             for (oc = 0u; oc < ld->out_c; ++oc) {
                 const int8_t *w = w_base + (oc * 9u);
+#ifdef GFX_SUBJECT_PACKED_BENCH
+                const uint32_t *pairs = mp->packed + 4*oc;
+                int32_t acc = patch[8]*w[8];
+                acc = dot_pair(a, pairs[0], acc);
+                acc = dot_pair(b, pairs[1], acc);
+                acc = dot_pair(d, pairs[2], acc);
+                acc = dot_pair(e, pairs[3], acc);
+#else
                 int32_t acc = 0;
                 uint32_t k;
                 for (k = 0u; k < 9u; ++k) {
                     acc += (int32_t)patch[k] * (int32_t)w[k];
                 }
+#endif
                 dst_px[oc] = requant_i32_to_i8(acc, b_base[oc], m_base[oc], s_base[oc], 1u);
             }
         }
@@ -341,9 +399,26 @@ static void dw_conv3x3_i8(const int8_t    *in,
             int32_t ix0 = (int32_t)(ox * stride) - 1;
             int8_t *dst_px = out + (((oy * out_w) + ox) * ch);
 
+#ifdef GFX_SUBJECT_PACKED_BENCH
+            /* Boundary tests are identical across channels. Resolve them once
+             * per pixel. All compact depthwise stages have <= 64 channels. */
+            static const int8_t zero[64] = {0};
+            const int8_t *tap[9];
+            for (unsigned y = 0; y < 3; ++y) {
+                uint32_t iy = (uint32_t)iy0 + y;
+                for (unsigned x = 0; x < 3; ++x) {
+                    uint32_t ix = (uint32_t)ix0 + x;
+                    tap[3*y+x] = iy < in_h && ix < in_w ? in+(iy*in_w+ix)*ch : zero;
+                }
+            }
+#endif
             for (c = 0u; c < ch; ++c) {
                 const int8_t *w = w_base + (c * 9u);
                 int32_t acc = 0;
+#ifdef GFX_SUBJECT_PACKED_BENCH
+                for (unsigned k = 0; k < 9; ++k)
+                    acc += tap[k][c]*w[k];
+#else
                 uint32_t ky, kx;
 
                 for (ky = 0u; ky < 3u; ++ky) {
@@ -360,6 +435,7 @@ static void dw_conv3x3_i8(const int8_t    *in,
                                (int32_t)w[(ky * 3u) + kx];
                     }
                 }
+#endif
                 dst_px[c] = requant_i32_to_i8(acc, b_base[c], m_base[c], s_base[c], 1u);
             }
         }
@@ -370,30 +446,6 @@ static void dw_conv3x3_i8(const int8_t    *in,
 /* Sign-extend pairs once, interleave four filters, then reuse each input pair.
  * All five hidden GSCS pointwise layers have input depths divisible by eight,
  * with at most 64 channels. Leave the odd five-output head on the generic path. */
-static uint32_t pack_pair(const int8_t *x) {
-    return (uint16_t)x[0] | ((uint32_t)(uint16_t)x[1] << 16);
-}
-
-static void pack_filters(ProSubjCnnCtx *ctx) {
-    for (unsigned id = L_DS1_PW; id <= L_DS5_PW; id += 2) {
-        const LayerDesc *ld = k_layers + id;
-        const int8_t *src = (const int8_t *)(ctx->model_base + SUBJ_OFF_WEIGHTS + ld->w_off);
-        uint32_t *dst = ctx->packed + ld->w_off/2;
-        for (unsigned c = 0; c < ld->out_c; c += 4)
-            for (unsigned i = 0; i < ld->in_c; i += 2)
-                for (unsigned j = c; j < c+4; ++j)
-                    *dst++ = pack_pair(src+j*ld->in_c+i);
-    }
-}
-
-static inline int32_t dot_pair(uint32_t a, uint32_t b, int32_t acc) {
-#if defined(__arm__) && defined(__ARM_FEATURE_DSP)
-    return __builtin_arm_smlad(a, b, acc);
-#else
-    return acc + (int16_t)a*(int16_t)b + (int16_t)(a>>16)*(int16_t)(b>>16);
-#endif
-}
-
 static void packed_pw(const int8_t *in, uint32_t spatial, const LayerDesc *ld,
                       const ModelPtrs *mp, int8_t *out) {
     uint32_t input[32];
@@ -404,6 +456,9 @@ static void packed_pw(const int8_t *in, uint32_t spatial, const LayerDesc *ld,
         const uint32_t *w = mp->packed + ld->w_off/2;
         for (unsigned c = 0; c < ld->out_c; c += 4) {
             int32_t sums[4] = {0,0,0,0};
+#ifdef __clang__
+#pragma clang loop unroll_count(4)
+#endif
             for (unsigned i = 0; i < ld->in_c/2u; ++i) {
                 for (unsigned j = 0; j < 4; ++j)
                     sums[j] = dot_pair(input[i], *w++, sums[j]);

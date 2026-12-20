@@ -28,7 +28,7 @@ def controller():
     return follow
 
 
-def frames(archive, name):
+def frames(archive, name, *, color=False):
     import numpy as np
     from PIL import Image
     keys = sorted(k for k in archive.namelist()
@@ -50,7 +50,8 @@ def frames(archive, name):
         with Image.open(io.BytesIO(archive.read(photo))) as im:
             if im.size != (w, h):
                 raise ValueError(f"Mask size mismatch in {key}")
-            yield truth, np.asarray(im.convert("L"))
+            sample = truth, np.asarray(im.convert("L"))
+            yield (*sample, im.convert("RGB")) if color else sample
 
 
 def detect(model, image, point, crop):

@@ -68,7 +68,7 @@ def specialize(path, mode):
     return model.SerializeToString()
 
 
-def predictor(blob, mode, threshold=.35):
+def predictor(blob, mode, threshold=.35, *, threads=2):
     """Return scored xywh boxes in the common 96-unit coordinate system."""
     import numpy as np
     import onnxruntime as ort
@@ -76,7 +76,7 @@ def predictor(blob, mode, threshold=.35):
     if not 0 < threshold < 1:
         raise ValueError("Invalid score floor")
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 2
+    opts.intra_op_num_threads = threads
     opts.log_severity_level = 3
     net = ort.InferenceSession(blob, opts, providers=["CPUExecutionProvider"])
     if net.get_modelmeta().custom_metadata_map.get("subject") != mode:
@@ -87,12 +87,13 @@ def predictor(blob, mode, threshold=.35):
         raise ValueError("Expected a supported square input")
     classes = len(CLASSES[mode])
 
-    def predict(image):
+    def predict(image, *, per_scale=False):
         bgr = np.asarray(image.resize((width, width), Image.Resampling.BILINEAR))[:, :, ::-1]
         data = (bgr - [103.53, 116.28, 123.675]) / [57.375, 57.12, 58.395]
         outputs = net.run(None, {name: data.astype("f").transpose(2, 0, 1)[None]})
-        candidates = []
+        levels = []
         for stride, raw in zip(STRIDES, outputs, strict=True):
+            candidates = []
             side = width//stride
             if raw.shape != (1, classes+32, side, side):
                 raise ValueError("Unexpected output dimensions")
@@ -104,6 +105,10 @@ def predictor(blob, mode, threshold=.35):
                 left, top = max(0, x-l), max(0, y-t)
                 rect = left, top, min(side, x+r)-left, min(side, y+b)-top
                 candidates.append((float(scores[y, x])*1000, tuple(float(p*96/side) for p in rect)))
+            levels.append(candidates)
+        if per_scale:
+            return levels
+        candidates = [box for level in levels for box in level]
         boxes = []
         for score, box in sorted(candidates, reverse=True):
             if all(iou(box, prev) <= .45 for _, prev in boxes):

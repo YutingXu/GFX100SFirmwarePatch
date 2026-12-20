@@ -13,7 +13,7 @@ import time
 from zipfile import ZipFile
 
 from tools.af_specialize import predictor
-from tools.bench_subject_cnn import DETECTION, Detector
+from tools.bench_subject_cnn import DETECTION, Detector, MODES
 from tools.bird_reference import negatives, normalized
 from tools.replay_af_follow import SEQUENCES, SOURCE, frames, iou, rectangle
 
@@ -89,17 +89,24 @@ void replay(AfStream *s, const Event *rows, AfDisplay *out, unsigned n) {
     return counts
 
 
-def replay(archive, name, predict, step, size, delay, worker=False, *, cropper=None, full_until_lock=False):
+def replay(archive, name, predict, step, size, delay, worker=False, *, cropper=None,
+           full_until_lock=False, mode=3, adaptive=False, clip=None):
     from PIL import Image
     state = (ct.c_uint32 * ((size+3)//4))()
     pending, events, timings, trace = {}, [], [], []
     stats = Counter(frames=0, requests=0, received=0, expired=0, shown=0,
                     matches=0, shifted=0, accepted=0)
-    for i, (truth, gray) in enumerate(frames(archive, name)):
+    if mode not in (3, 4, 5):
+        raise ValueError("Expected a selected subject mode")
+    if worker and (cropper or adaptive):
+        raise ValueError("ARM worker consumes full frames")
+    source = frames(archive, name) if clip is None else clip
+    for i, sample in enumerate(source):
+        truth, gray = sample[:2]
         if not i:
             tap = truth[:2]
         now = i*40
-        inp, out = Input(now, 3, *tap, 0), Display()
+        inp, out = Input(now, mode, *tap, 0), Display()
         luma = Image.fromarray(gray).resize((128, 128), Image.Resampling.BILINEAR).tobytes()
         reply = pending.pop(i, None)
         step(state, inp, luma, reply, out)
@@ -113,17 +120,26 @@ def replay(archive, name, predict, step, size, delay, worker=False, *, cropper=N
         events.append((event, bytes(out)))
         request, received, expired, _, shown, age, shifts, accepted = out[:8]
         if request:
-            key = f"DAVIS/JPEGImages/480p/{name}/{i:05}.jpg"
-            with Image.open(io.BytesIO(archive.read(key))) as im:
-                image = im.convert("RGB")
+            if clip is None:
+                key = f"DAVIS/JPEGImages/480p/{name}/{i:05}.jpg"
+                with Image.open(io.BytesIO(archive.read(key))) as im:
+                    image = im.convert("RGB")
+            else:
+                image = sample[2]
             start = time.perf_counter_ns()
             point = out[8:10] if shown else tap
             detector = predict
             if cropper and (shown or not full_until_lock):
-                detector = cropper(predict, (point[0]/4096, point[1]/4096))
+                center = point[0]/4096, point[1]/4096
+                if adaptive and shown:
+                    fraction = min(1., max(.5, 2*max(out[10:12])/4096))
+                    if fraction < 1:
+                        detector = cropper(predict, center, fraction)
+                else:
+                    detector = cropper(predict, center)
             boxes = [normalized(p, s) for s, p in detector(image)]
             timings.append((time.perf_counter_ns()-start)/1e6)
-            pending[i+delay] = Reply(request, now, 3, *tap, 0, len(boxes),
+            pending[i+delay] = Reply(request, now, mode, *tap, 0, len(boxes),
                                      *(x for box in boxes for x in box))
         ok = bool(shown) and iou(rectangle(truth), rectangle(out[8:])) >= .5
         stats.update(frames=1, requests=bool(request), received=bool(received), expired=bool(expired),
@@ -133,11 +149,12 @@ def replay(archive, name, predict, step, size, delay, worker=False, *, cropper=N
     return stats, events, timings, trace
 
 
-def static_controls(root, predict, step, size, delay):
+def static_controls(root, predict, step, size, delay, mode="bird"):
     """Stationary false detections can survive two-hit confirmation."""
     from PIL import Image
     counts = Counter(scenes=0, triggered=0, marked=0)
-    for path, _ in negatives(root, 500):
+    mode_id, classes = MODES[mode]
+    for path, _ in negatives(root, 500, classes):
         with Image.open(path) as im:
             image = im.convert("RGB")
         boxes = [normalized(p, s) for s, p in predict(image)]
@@ -149,7 +166,7 @@ def static_controls(root, predict, step, size, delay):
         luma = image.convert("L").resize((128, 128), Image.Resampling.BILINEAR).tobytes()
         pending = {}
         for i in range(4+delay):
-            inp, out = Input(40*i, 3, 2048, 2048, 0), Display()
+            inp, out = Input(40*i, mode_id, 2048, 2048, 0), Display()
             step(state, inp, luma, pending.pop(i, None), out)
             if out[0]:
                 pending[i+delay] = Reply(out[0], *inp, len(boxes), *(x for box in boxes for x in box))

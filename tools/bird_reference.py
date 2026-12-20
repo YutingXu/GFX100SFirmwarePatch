@@ -128,10 +128,10 @@ def reference_model(path):
     return predict
 
 
-def negatives(folder, count):
+def negatives(folder, count, classes=(1,)):
     ids = (folder / "ImageSets/Main/test.txt").read_text().split()
     for key in sorted(ids, key=lambda s: hashlib.sha256(s.encode()).digest()):
-        if not any(cls == 1 for cls, _ in voc_labels(folder / "Annotations" / f"{key}.xml")):
+        if not any(cls in classes for cls, _ in voc_labels(folder / "Annotations" / f"{key}.xml")):
             yield folder / "JPEGImages" / f"{key}.jpg", []
             count -= 1
             if not count:
