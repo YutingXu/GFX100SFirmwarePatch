@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Evaluate a local GSC1 blob with the firmware C kernel on COCO128."""
+"""Evaluate a local GSC1 blob with the firmware C kernel on COCO128 or VOC2007 validation."""
 import argparse
 import ctypes as ct
 import hashlib
@@ -8,10 +8,13 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 
 SOURCE = Path(__file__).resolve().parents[1] / "payload/src/pro_subject_cnn.c"
 CLASSES = ("animal", "bird", "car", "motorcycle", "airplane", "train")
 COCO_TO_GSC = {**dict.fromkeys(range(15, 24), 0), 14: 1, 2: 2, 3: 3, 4: 4, 6: 5}
+VOC_TO_GSC = {**dict.fromkeys(("cat", "cow", "dog", "horse", "sheep"), 0),
+              "bird": 1, "car": 2, "motorbike": 3, "aeroplane": 4, "train": 5}
 DETECTION = struct.Struct("<5HBB")
 
 
@@ -77,6 +80,32 @@ def labels(path):
     return result
 
 
+def voc_labels(path):
+    """Score all mapped objects, including difficult and truncated instances."""
+    tree = ET.parse(path)
+    w, h = int(tree.findtext("size/width")), int(tree.findtext("size/height"))
+    result = []
+    for obj in tree.findall("object"):
+        cls = VOC_TO_GSC.get(obj.findtext("name"))
+        if cls is None:
+            continue
+        x1, y1, x2, y2 = (int(obj.findtext("bndbox/" + field))
+                          for field in ("xmin", "ymin", "xmax", "ymax"))
+        if not (1 <= x1 <= x2 <= w and 1 <= y1 <= y2 <= h):
+            raise ValueError(f"Invalid VOC box in {path.name}")
+        # VOC pixel endpoints are one-based and inclusive.
+        result.append((cls, ((x1-1)*96/w, (y1-1)*96/h,
+                             (x2-x1+1)*96/w, (y2-y1+1)*96/h)))
+    return result
+
+
+def voc_pairs(root):
+    ids = (root / "ImageSets/Main/val.txt").read_text().split()
+    if len(ids) != 2510 or len(set(ids)) != len(ids) or not all(i.isdigit() for i in ids):
+        raise ValueError("Expected 2,510 distinct VOC2007 validation IDs")
+    return [(root / f"JPEGImages/{i}.jpg", root / f"Annotations/{i}.xml") for i in ids]
+
+
 def iou(a, b):
     x, y, w, h = a
     u, v, s, t = b
@@ -116,8 +145,9 @@ def image_pairs(root):
     return pairs
 
 
-def evaluate(blob, root, threshold=None):
-    pairs = image_pairs(root)
+def evaluate(blob, root, threshold=None, *, voc=False):
+    pairs = voc_pairs(root) if voc else image_pairs(root)
+    read_labels = voc_labels if voc else labels
     detector = Detector(blob)
     if threshold is not None:
         if not -128 <= threshold <= 127:
@@ -126,7 +156,7 @@ def evaluate(blob, root, threshold=None):
     counts = [dict(tp=0, fp=0, fn=0) for _ in CLASSES]
     negatives = false_alarms = triggered = 0
     for image, path in pairs:
-        truth = labels(path)
+        truth = read_labels(path)
         raw = detector.run(sample(image))
         score(raw, truth, counts)
         triggered += bool(raw)
@@ -142,7 +172,11 @@ def evaluate(blob, root, threshold=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--coco128", type=Path, required=True)
+    data = parser.add_mutually_exclusive_group(required=True)
+    data.add_argument("--coco128", type=Path)
+    data.add_argument("--voc2007", type=Path, help="Path to VOCdevkit/VOC2007")
     parser.add_argument("--threshold", type=int, help="Override the model's INT8 objectness threshold")
     args = parser.parse_args()
-    print(json.dumps(evaluate(args.model.read_bytes(), args.coco128, args.threshold), indent=2))
+    report = evaluate(args.model.read_bytes(), args.voc2007 or args.coco128,
+                      args.threshold, voc=args.voc2007 is not None)
+    print(json.dumps(report, indent=2))

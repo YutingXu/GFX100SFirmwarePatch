@@ -2,6 +2,8 @@
 
 **Keep the detector offline.** The ARM kernel ran correctly against the host reference, but the available experimental model missed all 122 labeled targets at its default threshold. This PR adds evaluation tools. It leaves the firmware build flags and subject tracking behavior unchanged. There is no bundled model and no startup call to the existing model loader.
 
+See the [camera dataset guide and real-photo training pilots](AF_DATASETS.md) for the follow-up experiments.
+
 ## Photo evaluation
 
 We ran [the C kernel](../payload/src/pro_subject_cnn.c) on [COCO128](https://docs.ultralytics.com/datasets/detect/coco128/). Of 128 photos, 126 had matching label files. We excluded images 250 and 508 instead of counting missing labels as negatives. The mapping uses zero-based COCO indices for animals (15–23), birds (14), cars (2), motorcycles (3), airplanes (4) and trains (6). Other labels, including trucks and buses, are outside this test.
