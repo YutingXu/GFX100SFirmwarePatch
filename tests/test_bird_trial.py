@@ -34,3 +34,23 @@ class BirdTrial(unittest.TestCase):
                              [(b"d", box)], {hashlib.sha256(b"b").digest()})
         self.assertEqual([r[0] for r in rows], [b"a", b"c", b"d"] + [b"a"]*9)
         self.assertEqual(rows[1][1], [])
+
+
+class CocoBirds(unittest.TestCase):
+    def test_exclude_crowds_and_pilot_ids(self):
+        import json
+        from tools.bird_coco import selections
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "annotations").mkdir()
+            photos = root / "images/train2017"
+            photos.mkdir(parents=True)
+            for index in range(128):
+                (photos / f"{index:012d}.jpg").touch()
+            records = [dict(image_id=key, category_id=cls, bbox=[2, 4, 6, 8], iscrowd=crowd)
+                       for key, cls, crowd in [(10, 16, 0), (130, 16, 0), (130, 16, 1),
+                                               (131, 17, 0), (132, 16, 0)]]
+            path = root / "annotations/instances_train2017.json"
+            path.write_text(json.dumps(dict(annotations=records)))
+            self.assertEqual(selections(root, root, "train"),
+                             [(root / "train2017/000000000132.jpg", [[2, 4, 6, 8]])])

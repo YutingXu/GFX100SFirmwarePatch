@@ -113,9 +113,13 @@ def main():
     for name in ("voc2007", "voc2012", "cub", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--voc-test", type=Path, help="Separate VOC2007 test root")
+    parser.add_argument("--coco", type=Path, help="COCO 2017 root for the expanded trial")
+    parser.add_argument("--coco128", type=Path, help="COCO128 root for exclusion")
     parser.add_argument("--model", type=Path, help="Evaluate existing weights instead of training")
     parser.add_argument("--baseline", type=Path, help="Compare an earlier Bird specialist")
     args = parser.parse_args()
+    if bool(args.coco) != bool(args.coco128):
+        parser.error("Supply --coco and --coco128 together")
     files = ["candidate-calibrated.gscs", "measurements.json"]
     if args.baseline:
         files.append("baseline-calibrated.gscs")
@@ -129,6 +133,13 @@ def main():
                 "cub_test": list(cub_rows(args.cub, False))}
     if args.voc_test:
         datasets["voc07_test"] = list(voc_rows(args.voc_test, "test"))
+    if args.coco:
+        from tools.bird_coco import rows as coco_rows, selections
+        from tools.bench_subject_cnn import sample
+        excluded = {hashlib.sha256(sample(p)).digest()
+                    for p in (args.coco128 / "images/train2017").glob("*.jpg")}
+        datasets["coco_birds"] = list(coco_rows(
+            selections(args.coco, args.coco128, "val"), excluded, False))
     if args.model:
         candidate = args.model.read_bytes()
     else:
@@ -136,11 +147,17 @@ def main():
         import torch
         from tools.train_subject_specialists import train
         held = {hashlib.sha256(x).digest() for rows in datasets.values() for x, _ in rows}
+        if args.coco:
+            held.update(excluded)
         rows = training_rows(voc_rows(args.voc2007, "train"), voc_rows(args.voc2012, "train"),
                              cub_rows(args.cub, True), held)
+        if args.coco:
+            held.update(hashlib.sha256(frame).digest() for frame, _ in rows)
+            extra = coco_rows(selections(args.coco, args.coco128, "train"), held, True)
+            rows.extend((frame, [(1, box) for box in boxes]) for frame, boxes in extra)
         frames = np.frombuffer(b"".join(x for x, _ in rows), dtype=np.uint8).reshape(-1, 96, 96)
         torch.set_num_threads(4)
-        train(frames, [y for _, y in rows], args.output, "bird", 180)
+        train(frames, [y for _, y in rows], args.output, "bird", 220 if args.coco else 180)
         candidate = (args.output / "bird.gscs").read_bytes()
 
     models = {"candidate": candidate}
