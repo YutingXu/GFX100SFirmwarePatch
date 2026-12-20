@@ -89,7 +89,7 @@ void replay(AfStream *s, const Event *rows, AfDisplay *out, unsigned n) {
     return counts
 
 
-def replay(archive, name, predict, step, size, delay, worker=False):
+def replay(archive, name, predict, step, size, delay, worker=False, *, cropper=None, full_until_lock=False):
     from PIL import Image
     state = (ct.c_uint32 * ((size+3)//4))()
     pending, events, timings, trace = {}, [], [], []
@@ -117,7 +117,11 @@ def replay(archive, name, predict, step, size, delay, worker=False):
             with Image.open(io.BytesIO(archive.read(key))) as im:
                 image = im.convert("RGB")
             start = time.perf_counter_ns()
-            boxes = [normalized(p, s) for s, p in predict(image)]
+            point = out[8:10] if shown else tap
+            detector = predict
+            if cropper and (shown or not full_until_lock):
+                detector = cropper(predict, (point[0]/4096, point[1]/4096))
+            boxes = [normalized(p, s) for s, p in detector(image)]
             timings.append((time.perf_counter_ns()-start)/1e6)
             pending[i+delay] = Reply(request, now, 3, *tap, 0, len(boxes),
                                      *(x for box in boxes for x in box))

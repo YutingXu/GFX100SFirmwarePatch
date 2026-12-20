@@ -2,6 +2,8 @@
 
 This guide covers firmware 2.13, the project's installed hooks, and a separate offline experiment. A sharp picture needs three things to agree at exposure time. The camera must follow the intended subject in the frame, place the focal plane at its current distance and release the shutter at an appropriate time. A box over a bird establishes only the first of those, and even then it can cover the body while the eye is elsewhere.
 
+See the [lower-compute Bird and eye trials](BIRD_REFINEMENT.md) and the [GF50 predictive motor replay](GF50_MOTOR.md) for the latest experiments.
+
 ## What actually runs
 
 [features.py](../features.py) identifies the hooks. All four profiles include the core phase-detection bounds guard. Only **stills** and **full** enable the AF capture group. The group changes selected calculations within the existing tasks. The firmware still schedules the tasks, selects the AF area, decides how to combine measurements, communicates with the lens and releases the shutter. The following is a functional walkthrough. The exact order and timing of proprietary tasks are unresolved.

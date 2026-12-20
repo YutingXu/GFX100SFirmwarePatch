@@ -82,15 +82,18 @@ def predictor(blob, mode, threshold=.35):
     if net.get_modelmeta().custom_metadata_map.get("subject") != mode:
         raise ValueError("Model mode mismatch")
     name = net.get_inputs()[0].name
+    width = net.get_inputs()[0].shape[-1]
+    if width not in (128, 192, 320) or net.get_inputs()[0].shape != [1, 3, width, width]:
+        raise ValueError("Expected a supported square input")
     classes = len(CLASSES[mode])
 
     def predict(image):
-        bgr = np.asarray(image.resize((320, 320), Image.Resampling.BILINEAR))[:, :, ::-1]
+        bgr = np.asarray(image.resize((width, width), Image.Resampling.BILINEAR))[:, :, ::-1]
         data = (bgr - [103.53, 116.28, 123.675]) / [57.375, 57.12, 58.395]
         outputs = net.run(None, {name: data.astype("f").transpose(2, 0, 1)[None]})
         candidates = []
         for stride, raw in zip(STRIDES, outputs, strict=True):
-            side = 320//stride
+            side = width//stride
             if raw.shape != (1, classes+32, side, side):
                 raise ValueError("Unexpected output dimensions")
             scores = 1/(1+np.exp(-raw[0, :classes].max(axis=0)))
