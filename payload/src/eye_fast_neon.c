@@ -22,6 +22,7 @@
  */
 
 #include "pro_mem_guard.h"
+#include "pro_eye_retry.h"
 
 #ifndef PRO_SHARED_STATE
 #  if defined(__arm__) && !defined(PRO_AB_HOST_TEST)
@@ -1083,9 +1084,8 @@ static int eye_stage34_ccl_select(EyeRegion *__restrict regions,
 
 extern u32 gfx_pro_native_menus_get_ai_subject_af(void) __attribute__((weak));
 
-int gfx_single_eye_search_fast(u16 *point, const u8 *image, u32 img_w, u32 img_h,
-                               u32 radius, const u16 *params, u32 roll, u32 eye) {
-    gfx_pro_guard_hook_enter(PRO_GUARD_SLOT_EYE_AF);
+int gfx_eye_search_candidate(u16 *point, const u8 *image, u32 img_w, u32 img_h,
+                             u32 radius, const u16 *params, u32 roll, u32 eye) {
     int ret = 0;
 
     if (!point || !image || !params) {
@@ -1151,6 +1151,14 @@ int gfx_single_eye_search_fast(u16 *point, const u8 *image, u32 img_w, u32 img_h
     ret = STOCK_STAGE5(point, center, step, params, roll, eye, thresh, regions) ? 1 : 0;
 
 out:
+    return ret;
+}
+
+int gfx_single_eye_search_fast(u16 *point, const u8 *image, u32 img_w, u32 img_h,
+                               u32 radius, const u16 *params, u32 roll, u32 eye) {
+    /* Keep speculative retry candidates out of the primary-search OSD. */
+    gfx_pro_guard_hook_enter(PRO_GUARD_SLOT_EYE_AF);
+    int ret = gfx_eye_search_candidate(point, image, img_w, img_h, radius, params, roll, eye);
     /* Publish lock-free SMP-safe seqlock eye telemetry for AI SUBJECT AF -> HUMAN+EYE OSD */
     if (point) {
         u16 px = point[0];

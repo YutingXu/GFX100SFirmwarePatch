@@ -1283,13 +1283,16 @@ i32 gfx_eye5_refine_validate_neon(
     const i16 *reseg_cfg,
     u8        *blob_arr
 ) {
-    i16 score = 0;
-    u16 best_xy[2] = { 0u, 0u };
+    /* The 2.13 picker writes two scores and two (x, y) pairs. Only
+     * candidate zero is consumed here, but both need writable storage. */
+    i16 scores[2] = { 0, 0 };
+    u16 best_xy[4] = { 0u, 0u, 0u, 0u };
 
-    i32 ok = FW_EYE5_PICK_BEST(&score, best_xy, roi_info, thresh_param, blob_arr);
+    i32 ok = FW_EYE5_PICK_BEST(scores, best_xy, roi_info, thresh_param, blob_arr);
     if (ok == 0) {
         return 0;
     }
+    i16 score = scores[0];
     if (score >= 16384) {
         out_xy[0] = 0u;
         out_xy[1] = 0u;
