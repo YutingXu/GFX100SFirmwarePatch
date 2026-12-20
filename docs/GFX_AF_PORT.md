@@ -38,3 +38,22 @@ The original [2.13 mode table](IMX461_SENSOR_MODES.md) contains 25 slots of 2,04
 The [GFX100 II](https://app.fujifilm-dsc.com/en-int/manual/gfx100ii/menu_shooting/af_mf_setting/) and [GFX100S II](https://app.fujifilm-dsc.com/en-int/manual/gfx100s-ii/menu_shooting/af_mf_setting/) AF controls motivate target selection near the user's AF point, manual reselection and a short wait for a lost subject. Our implementation uses independent thresholds and a constant-velocity forecast. None of the timing constants came from the donor software.
 
 FujiMod's GFX100S profile routes a simulated GF63 through SPI0. The lens model also supports a different controller on newer platforms. This common emulator model makes a useful integration test but provides no physical command compatibility guarantee. Before any handoff, capture synchronized XP4 AF measurements, native lens requests, readiness, position and actual sharpness for each lens and firmware pair. Verify units, direction, cancellation, end stops and timeout handling on the original platform. Keep the stock path in control while comparing predictions.
+
+## What does TSK_DIRECT_AF do?
+
+Its exact role is unresolved. Both newer packages have a distinct task label alongside the phase AF labels. Both also contain a lower-case `directaf` string in a separate component, alongside `hist` and `gzei`. The corresponding three task names occur in the first component. That pattern is consistent with separate named services. Neither order nor proximity establishes scheduling, data flow, priority, a motor command, or a neural network. The similarly named direct focus icons already exist on the original camera.
+
+The initial twelve-name comparison used a narrow AF and lens filter. A second pass compared complete printable identifiers, including AI and subject names. Both newer packages contain the following additional evidence absent from the original 2.13 RAM sample.
+
+| Observation | Interpretation to test on XP4 |
+|---|---|
+| Separate `TSK_AIPROC`, `TSK_SUBJDC`, `TSK_SUBJSUB` and `TSK_SUBJHIST` labels alongside phase, focus and chase tasks | Separate recognition from focus measurement and lens control. The names alone do not establish the division of work. |
+| AI debug labels for analysis, grouping, linking and detection output, with part, score, ID and rectangle fields | Associate parts with a subject and maintain identity across frames. |
+| Chase diagnostics distinguish reselection, merging, part selection, success and waiting to switch targets | Prefer a stable subject when a competing box wins one frame. Test subject switches explicitly. |
+| Before/after stabilization labels and dead zones for position and size | Measure box jitter separately from acquisition accuracy. A stable display rectangle can coexist with incorrect focus. |
+
+These are diagnostic artifacts. We did not establish which task emits a particular diagnostic or compare executing instruction paths. In particular, assigning the AI diagnostics to `TSK_DIRECT_AF` would be speculative.
+
+The [original GFX100S manual](https://app.fujifilm-dsc.com/en-int/manual/gfx100s/menu_shooting/af_mf_setting/) already describes speed sensitivity, switching and a wait for a lost face. Our XP4 work also identifies a correlation-filter tracker and phase-curve processing. The newer manuals extend selection and persistence to additional subject types. Both newer bodies received software-only AF revisions on unchanged hardware. That establishes an algorithmic contribution alongside sensor and processor changes. The magnitude of each contribution needs matched lens, scene, firmware, exposure and drive mode, with separate measurements of time to first correct box, time to sharp focus, switches and keeper rate. No published readout multiplier establishes an AF-loop multiplier.
+
+The [Bird reference trial](BIRD_REFERENCE.md) isolates the effect of better detections on our own tracker. It makes no assumption about which model the newer cameras use.
