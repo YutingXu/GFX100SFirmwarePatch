@@ -32,6 +32,9 @@ typedef struct {
 
 void gfx_af_follow(AfTrack *track, const AfFrame *frame, AfDecision *out);
 
+/* Offline marker only. Both frames must contain 128 x 128 packed luma bytes. */
+int gfx_af_shift(const uint8_t *prev, const uint8_t *curr, AfBox *box);
+
 enum { AF_NO_MOVE, AF_MOVE, AF_STOP };
 typedef struct {
     uint32_t ms, serial;
