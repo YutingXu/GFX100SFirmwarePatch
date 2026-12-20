@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Evaluate a local GSC1 blob with the firmware C kernel on COCO128 or VOC2007 validation."""
+"""Evaluate a local GSC1 or GSCS blob with the firmware C kernel on COCO128 or VOC2007 validation."""
 import argparse
 import ctypes as ct
 import hashlib
@@ -15,6 +15,8 @@ CLASSES = ("animal", "bird", "car", "motorcycle", "airplane", "train")
 COCO_TO_GSC = {**dict.fromkeys(range(15, 24), 0), 14: 1, 2: 2, 3: 3, 4: 4, 6: 5}
 VOC_TO_GSC = {**dict.fromkeys(("cat", "cow", "dog", "horse", "sheep"), 0),
               "bird": 1, "car": 2, "motorbike": 3, "aeroplane": 4, "train": 5}
+# Native menu mode and corresponding GSC1 classes. GSCS has one local class.
+MODES = {"bird": (3, (1,)), "animal": (4, (0,)), "vehicle": (5, (2, 3, 4, 5))}
 DETECTION = struct.Struct("<5HBB")
 
 
@@ -25,10 +27,18 @@ class Context(ct.Structure):
 
 
 class Detector:
-    def __init__(self, blob):
+    def __init__(self, blob, mode=None):
+        self.specialist = blob[:4] == b"GSCS"
+        if self.specialist:
+            if mode not in MODES or len(blob) < 64 or struct.unpack_from("<I", blob, 32)[0] != MODES[mode][0]:
+                raise ValueError("GSCS requires a matching subject mode")
+        self.defines = ("-DGFX_SUBJECT_SPECIALIST_BENCH",) if self.specialist else ()
+        self.arena_bytes = 27648 if self.specialist else 55296
+        self.head_offset = 18432 if self.specialist else 36864
+        self.head_bytes = 36 * (5 if self.specialist else 11)
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp) / "subject.so"
-            subprocess.run(["clang", "-std=c11", "-O2", "-fPIC", "-shared",
+            subprocess.run(["clang", "-std=c11", "-O2", "-fPIC", "-shared", *self.defines,
                             str(SOURCE), "-o", str(lib)], check=True)
             self.lib = ct.CDLL(str(lib))
         ptr, u32 = ct.c_void_p, ct.c_uint32
@@ -41,11 +51,13 @@ class Detector:
         self.detect.restype = ct.c_int32
         self.ctx = Context()
         self.model = ct.create_string_buffer(blob)  # zero-copy loader borrows this storage
-        self.arena = (u32 * (55296 // 4))()
+        self.arena = (u32 * (self.arena_bytes // 4))()
         init(ct.byref(self.ctx))
         status = load(ct.byref(self.ctx), self.model, len(blob))
         if status:
-            raise ValueError(f"GSC1 loader returned {status}")
+            raise ValueError(f"Model loader returned {status}")
+        if mode and not self.specialist:
+            self.ctx.mask = sum(1 << i for i in MODES[mode][1])
 
     def run(self, frame):
         if len(frame) != 96 * 96:
@@ -145,19 +157,30 @@ def image_pairs(root):
     return pairs
 
 
-def evaluate(blob, root, threshold=None, *, voc=False):
+def mode_boxes(raw, truth, mode):
+    """Score all vehicle subtypes as the single target exposed by the menu."""
+    classes = MODES[mode][1]
+    boxes = b"".join(DETECTION.pack(x, y, w, h, value, 0, 0)
+                     for x, y, w, h, value, _, _ in DETECTION.iter_unpack(raw))
+    return boxes, [(0, box) for cls, box in truth if cls in classes]
+
+
+def evaluate(blob, root, threshold=None, *, voc=False, mode=None):
     pairs = voc_pairs(root) if voc else image_pairs(root)
     read_labels = voc_labels if voc else labels
-    detector = Detector(blob)
+    detector = Detector(blob, mode)
     if threshold is not None:
         if not -128 <= threshold <= 127:
             raise ValueError("Objectness threshold must fit in INT8")
         detector.ctx.threshold = threshold
-    counts = [dict(tp=0, fp=0, fn=0) for _ in CLASSES]
+    names = (mode,) if mode else CLASSES
+    counts = [dict(tp=0, fp=0, fn=0) for _ in names]
     negatives = false_alarms = triggered = 0
     for image, path in pairs:
         truth = read_labels(path)
         raw = detector.run(sample(image))
+        if mode:
+            raw, truth = mode_boxes(raw, truth, mode)
         score(raw, truth, counts)
         triggered += bool(raw)
         if not truth:
@@ -166,17 +189,18 @@ def evaluate(blob, root, threshold=None, *, voc=False):
     return dict(sha256=hashlib.sha256(blob).hexdigest(), threshold=detector.ctx.threshold,
                 nms=detector.ctx.nms, images=len(pairs), triggered=triggered,
                 negatives=negatives, negative_triggers=false_alarms,
-                classes=dict(zip(CLASSES, counts)))
+                classes=dict(zip(names, counts)))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--mode", choices=MODES, help="Select one specialist or mask the GSC1 detector")
     data = parser.add_mutually_exclusive_group(required=True)
     data.add_argument("--coco128", type=Path)
     data.add_argument("--voc2007", type=Path, help="Path to VOCdevkit/VOC2007")
     parser.add_argument("--threshold", type=int, help="Override the model's INT8 objectness threshold")
     args = parser.parse_args()
     report = evaluate(args.model.read_bytes(), args.voc2007 or args.coco128,
-                      args.threshold, voc=args.voc2007 is not None)
+                      args.threshold, voc=args.voc2007 is not None, mode=args.mode)
     print(json.dumps(report, indent=2))

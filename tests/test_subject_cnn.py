@@ -7,7 +7,7 @@ import tempfile
 import unittest
 import zlib
 
-from tools.bench_subject_cnn import CLASSES, DETECTION, Detector, labels, score, voc_labels, voc_pairs
+from tools.bench_subject_cnn import CLASSES, DETECTION, Detector, labels, mode_boxes, score, voc_labels, voc_pairs
 
 
 def constant_head():
@@ -37,6 +37,37 @@ class SubjectCNN(unittest.TestCase):
         self.assertEqual(DETECTION.unpack_from(raw), (0, 0, 20, 20, 593, 1, 0))
         detector.ctx.threshold = 33
         self.assertEqual(detector.run(bytes(96 * 96)), b"")
+
+    @unittest.skipUnless(shutil.which("clang"), "host Clang unavailable")
+    def test_compact_subject_mode(self):
+        # Single-class head. There is no class score between objectness and dx.
+        blob = bytearray(14960)
+        struct.pack_into("<4sIIIHH4B6BbBI", blob, 0, b"GSCS", 1, len(blob), 0,
+                         96, 96, 6, 6, 1, 5, 8, 16, 32, 48, 64, 64, 24, 45, 3)
+        biases = 64 + 11248
+        for channel, bias in [(400, 64), (401, 32)]:
+            struct.pack_into("<i", blob, biases + 4 * channel, bias)
+            struct.pack_into("<i", blob, biases + 4 * (405 + channel), 1 << 30)
+        struct.pack_into("<I", blob, 12, zlib.crc32(blob[16:]))
+        for mode in (None, "animal", "vehicle"):
+            with self.assertRaisesRegex(ValueError, "matching subject mode"):
+                Detector(bytes(blob), mode)
+        detector = Detector(bytes(blob), "bird")
+        self.assertEqual(detector.arena_bytes, 27648)
+        raw = detector.run(bytes(96 * 96))
+        self.assertEqual(DETECTION.unpack_from(raw), (0, 0, 22, 20, 625, 0, 0))
+        self.assertEqual(len(raw), 8 * DETECTION.size)
+        with self.assertRaisesRegex(ValueError, "loader returned -5"):
+            Detector(bytes(blob[:-1]) + b"\x01", "bird")
+
+    def test_subject_mode_scoring(self):
+        # A train and a car are both vehicle targets. A bird is a distractor.
+        truth = [(5, (10, 10, 8, 8)), (2, (50, 40, 6, 6)), (1, (5, 5, 8, 8))]
+        raw = DETECTION.pack(10, 10, 8, 8, 700, 5, 0)
+        boxes, selected = mode_boxes(raw, truth, "vehicle")
+        self.assertEqual(selected, [(0, truth[0][1]), (0, truth[1][1])])
+        self.assertEqual(DETECTION.unpack(boxes)[5], 0)
+        self.assertEqual(mode_boxes(b"", truth, "animal"), (b"", []))
 
     def test_label_mapping(self):
         with tempfile.TemporaryDirectory() as tmp:

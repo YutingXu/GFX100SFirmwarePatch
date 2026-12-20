@@ -1,5 +1,7 @@
 # Datasets for subject AF
 
+See [one compact detector per AF mode](AF_SPECIALISTS.md) for the Bird, Animal and Vehicle experiments.
+
 The first question is whether the detector can find a subject in a single frame. A useful camera also has to choose a focus point on that subject, keep its identity through occlusion, and move the lens in time. Each step needs different labels.
 
 | What to test | Data to use | Measurement |

@@ -9,21 +9,26 @@ import tempfile
 
 import features
 from packer.build_payload import build_dual_slot_payload, SLOT_A_BASE
-from tools.bench_subject_cnn import DETECTION, Detector, image_pairs, sample
+from tools.bench_subject_cnn import DETECTION, MODES, Detector, image_pairs, sample
 
 # Addresses within the runner's scratch RAM, independent of the camera memory map.
 MODEL, CTX, INPUT, ARENA, OUTPUT = (0x4000000, 0x4100000, 0x4200000, 0x4300000, 0x4400000)
 
 
-def compare(runner, model, root, work, optimize):
+def compare(runner, model, root, work, optimize, mode=None):
     blob = model.read_bytes()
-    host = Detector(blob)
+    host = Detector(blob, mode)
+    if mode and not host.specialist:
+        raise ValueError("ARM --mode requires a GSCS specialist")
+    defines = dict(features.SOURCE_DEFINES)
+    if host.specialist:
+        defines["pro_subject_cnn.c"] = host.defines
     small, fast = features.OS_SOURCES, features.O3_SOURCES
     if optimize:
         small = tuple(name for name in small if name != "pro_subject_cnn.c")
         fast = (*fast, "pro_subject_cnn.c")
     payload = build_dual_slot_payload(
-        build_dir=work, extra_defines=features.SOURCE_DEFINES,
+        build_dir=work, extra_defines=defines,
         os_sources=small, o3_sources=fast, asm_sources=features.ASM_SOURCES,
         exported_syms=features.EXPORTED_SYMS, shared_state_syms=features.SHARED_STATE_SYMS,
         immutable_syms=features.IMMUTABLE_SYMS, aapcs_sym_order=features.AAPCS_SYM_ORDER,
@@ -51,11 +56,11 @@ def compare(runner, model, root, work, optimize):
         frame = sample(image)
         (work / "frame").write_bytes(frame)
         raw = host.run(frame)
-        # After NMS, buffer B still contains the full 6 x 6 x 11 INT8 output.
-        head = bytes(host.arena)[36864:36864 + 396]
-        result = call("detect", [CTX, INPUT, 96, 96, 96, ARENA, 55296, OUTPUT, 8],
+        # After NMS, buffer B still contains the full INT8 output.
+        head = bytes(host.arena)[host.head_offset:host.head_offset + host.head_bytes]
+        result = call("detect", [CTX, INPUT, 96, 96, 96, ARENA, host.arena_bytes, OUTPUT, 8],
                       [(CTX, "loaded"), (INPUT, "frame")],
-                      [(OUTPUT, 8 * DETECTION.size, "boxes"), (ARENA + 36864, 396, "head")])
+                      [(OUTPUT, 8 * DETECTION.size, "boxes"), (ARENA + host.head_offset, host.head_bytes, "head")])
         if (result["r0"] * DETECTION.size != len(raw) or
                 (work / "head").read_bytes() != head or
                 (work / "boxes").read_bytes()[:len(raw)] != raw):
@@ -71,7 +76,8 @@ if __name__ == "__main__":
     parser.add_argument("--runner", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--coco128", type=Path, required=True)
+    parser.add_argument("--mode", choices=MODES, help="Required for a GSCS specialist")
     parser.add_argument("--o3", action="store_true", help="Compile just the CNN at -O3 instead of -Os")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        print(json.dumps(compare(args.runner, args.model, args.coco128, Path(tmp), args.o3), indent=2))
+        print(json.dumps(compare(args.runner, args.model, args.coco128, Path(tmp), args.o3, args.mode), indent=2))

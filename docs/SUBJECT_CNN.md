@@ -1,5 +1,7 @@
 # Can a small CNN drive subject AF on GFX100S 2.13?
 
+See [one compact detector per AF mode](AF_SPECIALISTS.md) for the Bird, Animal and Vehicle experiments.
+
 **Keep the detector offline.** The ARM kernel ran correctly against the host reference, but the available experimental model missed all 122 labeled targets at its default threshold. This PR adds evaluation tools. It leaves the firmware build flags and subject tracking behavior unchanged. There is no bundled model and no startup call to the existing model loader.
 
 See the [camera dataset guide and real-photo training pilots](AF_DATASETS.md) for the follow-up experiments.
