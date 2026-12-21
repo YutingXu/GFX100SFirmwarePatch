@@ -41,14 +41,34 @@ void profile(const int8_t *a, const int8_t *w, int32_t *dst, uint32_t width) {
 """
 
 
+def aggregate(layers):
+    pairs, packed_pairs = Counter(), Counter()
+    macs = 0
+    for depth, out, pixels in layers:
+        macs += pixels*depth*out
+        pairs[depth] += pixels*((out+1)//2)
+        packed_pairs[depth] += pixels*((out+3)//4)*2
+    if not pairs:
+        raise ValueError("No pointwise layers")
+    return pairs, packed_pairs, macs
+
+
+def student_shapes(mode):
+    # Aggregate spatial positions from the static 128 graphs by (input, output).
+    head = {"bird": 33, "animal": 41, "vehicle": 36}[mode]
+    return aggregate([(24, 58, 1280), (58, 58, 1792), (96, head, 340), (96, 48, 400),
+                      (96, 96, 768), (116, 96, 256), (116, 116, 1280), (192, 48, 400),
+                      (192, 96, 400), (232, 96, 64), (232, 232, 192), (464, 96, 16)])
+
+
 def pointwise_shapes(model):
-    """Aggregate pairs by input depth. Only static, even-output, ungrouped layers."""
+    """Count logical MACs separately from filters padded to pairs and groups of four."""
     import onnx
     graph = onnx.shape_inference.infer_shapes(model).graph
     dims = {v.name: tuple(d.dim_value for d in v.type.tensor_type.shape.dim)
             for v in list(graph.value_info) + list(graph.output)}
     weights = {v.name: tuple(v.dims) for v in graph.initializer}
-    pairs, packed_pairs = Counter(), Counter()
+    layers = []
     for node in graph.node:
         if node.op_type != "Conv":
             continue
@@ -57,14 +77,11 @@ def pointwise_shapes(model):
             continue
         batch, channels, rows, cols = dims[node.output[0]]
         group = next((attr.i for attr in node.attribute if attr.name == "group"), 1)
-        if (group != 1 or batch != 1 or out != channels or out % 2 or
+        if (group != 1 or batch != 1 or out != channels or out <= 0 or
                 min(rows, cols, depth) <= 0 or depth > 4096):
             raise ValueError("Unsupported pointwise layer")
-        pairs[depth] += rows*cols*(out//2)
-        packed_pairs[depth] += rows*cols*((out+3)//4)*2
-    if not pairs:
-        raise ValueError("No pointwise layers")
-    return pairs, packed_pairs
+        layers.append((depth, out, rows*cols))
+    return aggregate(layers)
 
 
 def build(work, packed=False):
@@ -99,26 +116,40 @@ def measure(work, runner, depth, stride, packed=False):
     else:
         (work / "inputs").write_bytes(data.tobytes())
         offset, width = stride, stride
-    command = [runner, "--no-neon", "--entry", "0x4000000",
-               "--overlay", f"0x4000000:{work}/profile.bin",
-               "--overlay", f"0x4100000:{work}/inputs",
-               "--arg", "0x4100000", "--arg", hex(0x4100000+offset),
-               "--arg", "0x4200000", "--arg", str(width),
-               "--dump", f"0x4200000:512:{work}/out"]
-    result = json.loads(subprocess.check_output(command))
-    dots = struct.unpack("<128i", (work / "out").read_bytes())
+    if runner:
+        command = [runner, "--no-neon", "--entry", "0x4000000",
+                   "--overlay", f"0x4000000:{work}/profile.bin",
+                   "--overlay", f"0x4100000:{work}/inputs",
+                   "--arg", "0x4100000", "--arg", hex(0x4100000+offset),
+                   "--arg", "0x4200000", "--arg", str(width),
+                   "--dump", f"0x4200000:512:{work}/out"]
+        instructions = json.loads(subprocess.check_output(command))["avg_instructions"]
+        raw = (work / "out").read_bytes()
+    else:
+        from tools.bench_af_budget import Trial, BASE, IMAGE, OUTPUT
+        cpu = Trial((work / "profile.bin").read_bytes(), {"profile": BASE}, set(),
+                    (work / "inputs").read_bytes(), b"")
+        cpu.call("profile", IMAGE, IMAGE+offset, OUTPUT, width)
+        instructions = cpu.instructions
+        raw = cpu.cpu.mem_read(OUTPUT, 512)
+    dots = struct.unpack("<128i", raw)
     if not np.array_equal(dots, values[1:].astype("i4") @ values[0].astype("i4")):
         raise RuntimeError(f"ARM dot product mismatch at {depth}/{stride}")
-    return result["avg_instructions"]/64
+    return instructions/64
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runner", type=Path, required=True)
-    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--runner", type=Path, help="FujiMod runner (default uses Unicorn)")
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--model", type=Path)
+    src.add_argument("--student128", choices=("bird", "animal", "vehicle"))
     args = parser.parse_args()
-    import onnx
-    pairs, packed_pairs = pointwise_shapes(onnx.load(args.model))
+    if args.model:
+        import onnx
+        pairs, packed_pairs, macs = pointwise_shapes(onnx.load(args.model))
+    else:
+        pairs, packed_pairs, macs = student_shapes(args.student128)
     rows = []
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -133,7 +164,7 @@ def main():
         for row in rows:
             depth = row["depth"]
             row["packed"] = measure(work, args.runner, depth, (depth+7) & ~7, packed=True)
-    print(json.dumps(dict(rows=rows, macs=sum(2*d*n for d, n in pairs.items()),
+    print(json.dumps(dict(rows=rows, macs=macs,
                           estimates={k: round(sum(r[k]*r["packed_pairs" if k == "packed" else "pairs"] for r in rows))
                                      for k in ("plain", "padded", "packed")}), indent=2))
 

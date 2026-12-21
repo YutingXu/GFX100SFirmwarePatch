@@ -86,6 +86,8 @@ On 500 VOC test scenes without bird labels we held each image stationary, repeat
 
 ### ARMv7 compute budget
 
+Use the [XP4 calculator, benchmark and camera timing protocol](AF_XP4_BUDGET.md) to size a new model before training.
+
 For the 128 and 192 pixel detector trials, see [specialist distillation and tracking](AF_OPTIMIZATION.md). Those graphs run on the host. The measurements below use the separate compact GSCS models.
 
 The packed kernel uses 22,496 more bytes in the worker context. At load time it expands signed filter pairs and interleaves four output filters. During a 1 × 1 convolution it packs each activation vector once per position and reuses it across filters. SMLAD accumulates two signed products into a 32-bit sum. The odd five-channel output head keeps its original implementation. The frame ring and tracking state occupy another 196,736 bytes. The compact model takes 14,960 bytes and activation scratch takes 27,648 bytes. Additional memory bandwidth and cache pressure are unmeasured.
