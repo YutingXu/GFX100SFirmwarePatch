@@ -112,6 +112,7 @@ OS_SOURCES: Tuple[str, ...] = (
     "pro_stock_3a_pdaf_neon.c",
     "pro_stock_capture_p2_neon.c",
     "pro_stock_cdaf_eye5_neon.c",
+    "pro_eye_retry.c",
     "pro_cinema_log_luts.c",
     "pro_raw_mjpeg_rec.c",
     "pro_timecode_sync.c",
@@ -211,6 +212,7 @@ EXPORTED_SYMS: Tuple[str, ...] = (
     "gfx_pro_tramp_theme_menu_allow",
     # System / UI / Math / Capture / Eye-AF accelerators
     "gfx_single_eye_search_fast",
+    "gfx_eye_pair_retry",
     "gfx_pro_eye_af_get_telemetry",
     "gfx_turbo_memset",
     "gfx_turbo_memset32",
@@ -472,6 +474,7 @@ AAPCS_SYM_ORDER: Tuple[str, ...] = (
     "gfx_pro_tramp_uhdr_save",
     "gfx_pro_tramp_fn_dispatch",
     "gfx_pro_tramp_lens_wake_catalog",
+    "gfx_eye_pair_retry",
 )
 
 # Zero-clobber atomic A/B trampolines (preserve caller r0-r12 / NZCV).
@@ -600,7 +603,13 @@ class HookSpec:
     word_val: int = 0  # literal u32 for kind=="word"
 
 
-# Complete v0.1.0 hook table (matches verified GFX100S 2.13 RAM opcodes verbatim).
+# Explicit AF experiments. Keep the stock pair routine callable at 0x025A7A4C.
+EYE_RETRY_HOOK = HookSpec("eye_pair_retry", "af_capture", "branch", 0x025A8E38,
+                          0xEBFFFB03, "gfx_eye_pair_retry", True)
+EYE_WINDOW36_HOOK = HookSpec("eye_window36", "af_capture", "word", 0x025A7A90,
+                             0xE3A03028, word_val=0xE3A03024)
+
+# Standard hook table (matches verified GFX100S 2.13 RAM opcodes verbatim).
 HOOK_SPECS: Tuple[HookSpec, ...] = (
     # Core safety & OSD
     HookSpec("hw_exc_fatal_panic", "core", "branch", 0x00057BE8, 0xEBFFFFC3, "gfx_pro_hw_exception_handler", True),

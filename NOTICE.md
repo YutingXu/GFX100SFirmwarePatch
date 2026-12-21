@@ -22,7 +22,7 @@ Output licensing depends on its contents, including any generated code; a comple
 
 - **[justjake/fujimod](https://github.com/justjake/fujimod)**: foundational GFX100S research, loader tooling, and offline emulation infrastructure consulted during development.
 - **FujiHack**: pioneering open-source camera firmware research and community documentation.
-- **[xlxsui/gfx100s-firmware](https://github.com/xlxsui/gfx100s-firmware)**: prior GFX100S community research, inspiration, and feature exploration.
+- **[xlxsui/gfx100s-firmware](https://github.com/xlxsui/gfx100s-firmware)** inspired the optional frontal eye-search experiments. Credit goes to xlxsui for [testing a smaller primary window and retrying missing eyes](https://github.com/xlxsui/gfx100s-firmware/blob/3e0251d/docs/眼搜索优化.md). Our 2.13 implementation saves the incoming seeds, requires a detected partner and uses our own accelerated search and acceptance checks. No upstream code or weights were imported for these changes.
 
 These are independent external references and contributors. This repository does not imply endorsement by any camera manufacturer or upstream maintainer, and all respective licenses remain applicable.
 

@@ -68,11 +68,22 @@ def _encode_hooks(
     *,
     debug_gate: bool,
     debug_gate_va: int,
+    eye_retry: bool = False,
+    eye_window: int = 40,
 ) -> List[PatchWord]:
     edits: List[PatchWord] = []
     enabled_set = set(enabled_features)
 
-    for spec in feat.HOOK_SPECS:
+    hooks = list(feat.HOOK_SPECS)
+    if eye_window not in (36, 40):
+        raise ValueError("Expected a 36 or 40 pixel eye window")
+    if (eye_retry or eye_window != 40) and "af_capture" not in enabled_set:
+        raise ValueError("Eye experiments require af_capture (stills or full profile)")
+    if eye_retry:
+        hooks.append(feat.EYE_RETRY_HOOK)
+    if eye_window == 36:
+        hooks.append(feat.EYE_WINDOW36_HOOK)
+    for spec in hooks:
         if spec.feature not in enabled_set:
             continue
         feat.check_addr_safe(spec.addr, spec.name)
@@ -195,6 +206,8 @@ def _build_image(args: argparse.Namespace) -> int:
             enabled,
             debug_gate=args.debug_gate,
             debug_gate_va=payload.syms_a["gfx_pro_cfg_f7_debug_gate"],
+            eye_retry=args.eye_retry,
+            eye_window=args.eye_window,
         )
         if "menus" in enabled:
             for tp in menu.table_patches:
@@ -236,6 +249,8 @@ def _build_image(args: argparse.Namespace) -> int:
             "profile": args.profile,
             "features": enabled,
             "debug_gate": bool(args.debug_gate),
+            "eye_retry": args.eye_retry,
+            "eye_window": args.eye_window,
             "read_mode": pack_summary["read_mode"],
             "flash_writes": 0,
             "bkup_writes": 0,
@@ -336,6 +351,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--payload-dir", help="Optional path to payload/src/ directory.")
     p.add_argument("--read-mode", choices=("fast", "rom"), default="fast", help="ffinit read mode (default: fast).")
     p.add_argument("--debug-gate", action="store_true", help="Include optional USB debug-gate hook (0x0129d25c).")
+    p.add_argument("--eye-retry", action="store_true",
+                   help="Experimental single missing-eye retry (requires af_capture).")
+    p.add_argument("--eye-window", type=int, choices=(36, 40), default=40,
+                   help="Frontal primary eye search window (default 40, experimental 36 requires af_capture).")
     p.add_argument("--keep-build", action="store_true", help="Keep intermediate ELFs/objects under <output>/_build.")
     return p
 

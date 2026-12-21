@@ -1,0 +1,90 @@
+{
+  "clang": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+  "unicorn": "2.1.4",
+  "flags": [
+    "--target=armv7-none-eabi",
+    "-mcpu=cortex-a7",
+    "-marm",
+    "-mfpu=vfpv4-d16",
+    "-mfloat-abi=softfp",
+    "-mno-unaligned-access",
+    "-ffreestanding",
+    "-fno-builtin",
+    "-fno-stack-protector"
+  ],
+  "eye": {
+    "macs": 9888000,
+    "scalar": {
+      "instructions": 36597352,
+      "smlad": 0,
+      "sha256": "05f69131dae7f9cfeb5371d2856e10b2be2bcc577e2c99e2583b62c10173d2b4"
+    },
+    "packed": {
+      "instructions": 18773492,
+      "smlad": 4953600,
+      "sha256": "8b63b98abfd5b3617b314c611da995068404545cfc0c09c65b1879e3dd0b95fb"
+    }
+  },
+  "motion8": {
+    "macs": 5732352,
+    "scalar": {
+      "instructions": 24377635,
+      "smlad": 0,
+      "sha256": "1ec8706fcd63730f05798af4881ec60b94da1d4a95afc88d5c9542f0b57081a0"
+    },
+    "packed": {
+      "instructions": 16022479,
+      "smlad": 2912256,
+      "sha256": "6f2048af5da0f025424bfd0db290aea18d27f60bd07aafc5098016395d5880ad"
+    }
+  },
+  "motion16": {
+    "macs": 20754432,
+    "scalar": {
+      "instructions": 80888331,
+      "smlad": 0,
+      "sha256": "8f742c8865af133df0f8c330653db4fa6cead121799003cefcf3a2fe3415869a"
+    },
+    "packed": {
+      "instructions": 45974232,
+      "smlad": 10469376,
+      "sha256": "fe7478ebf4e5f20378db9c97156a44c45b7829a07a29589c3a5bb276a7c5b1c9"
+    }
+  },
+  "gscs": {
+    "macs": 747072,
+    "scalar": {
+      "instructions": 6407273,
+      "smlad": 0,
+      "sha256": "bcda0b733eb138733a1739b6327b24e20a60f068d669fc7dbddb2dbb6997f267"
+    },
+    "dsp": {
+      "instructions": 5122803,
+      "smlad": 236160,
+      "sha256": "dcda33299c6dcf02cb11abac5aa73ca8ee72ee180b7b60813f038645aa3beb12"
+    },
+    "packed": {
+      "instructions": 4215695,
+      "smlad": 309888,
+      "sha256": "6764e89c9cabff592a9c84d21a31c4992fc01c4e029d2813eaecea66cb5a62b2"
+    }
+  },
+  "gsc1": {
+    "macs": 2443392,
+    "scalar": {
+      "instructions": 17813400,
+      "smlad": 0,
+      "sha256": "740501e0e3806a0c467ada102d973895b49f4c4f3d53c725b1e946e26ee4889d"
+    },
+    "dsp": {
+      "instructions": 12037441,
+      "smlad": 946944,
+      "sha256": "166a2c59ca44f1dc16c0062591a36e24e53e393822b24a7b3394344214fae2a5"
+    },
+    "size": {
+      "instructions": 13910876,
+      "smlad": 946944,
+      "sha256": "cbdbc0ee8553c9ddb0dea3c199ae9237503fc52a45c12f9248e9580d1c532c5e"
+    }
+  }
+}

@@ -40,6 +40,21 @@ typedef struct LayerDesc {
 } LayerDesc;
 
 static const LayerDesc k_layers[PRO_SUBJ_NUM_LAYERS] = {
+#ifdef GFX_SUBJECT_SPECIALIST_BENCH
+    /* Same strides, half-width hidden layers, binary 5-channel head. */
+    {     0u,   0u,  1u,  8u },
+    {    72u,   8u,  8u,  8u },
+    {   144u,  16u,  8u, 16u },
+    {   272u,  32u, 16u, 16u },
+    {   416u,  48u, 16u, 32u },
+    {   928u,  80u, 32u, 32u },
+    {  1216u, 112u, 32u, 48u },
+    {  2752u, 160u, 48u, 48u },
+    {  3184u, 208u, 48u, 64u },
+    {  6256u, 272u, 64u, 64u },
+    {  6832u, 336u, 64u, 64u },
+    { 10928u, 400u, 64u,  5u }
+#else
     {     0u,   0u,   1u,  16u }, /* stem   3x3 s2:   144 B */
     {   144u,  16u,  16u,  16u }, /* ds1_dw 3x3 s2:   144 B */
     {   288u,  32u,  16u,  32u }, /* ds1_pw 1x1:      512 B */
@@ -52,15 +67,21 @@ static const LayerDesc k_layers[PRO_SUBJ_NUM_LAYERS] = {
     { 23008u, 544u, 128u, 128u }, /* ds5_dw 3x3 s1: 1,152 B */
     { 24160u, 672u, 128u, 128u }, /* ds5_pw 1x1:   16,384 B */
     { 40544u, 800u, 128u,  11u }  /* head   1x1:    1,408 B -> total 41,952 B, 811 ch */
+#endif
 };
 
 /* Compile-time sanity checks on ABI and budget. */
 typedef char assert_hdr_64[(sizeof(ProSubjModelHeader) == 64u) ? 1 : -1];
 typedef char assert_model_fit[(PRO_SUBJ_MODEL_EXACT_BYTES <= PRO_SUBJ_MAX_MODEL_BYTES) ? 1 : -1];
+#ifdef GFX_SUBJECT_SPECIALIST_BENCH
+typedef char assert_head_end[((10928u + 64u * 5u) == PRO_SUBJ_TOTAL_WEIGHTS) ? 1 : -1];
+typedef char assert_ch_end[((400u + 5u) == PRO_SUBJ_TOTAL_CH) ? 1 : -1];
+#else
 typedef char assert_head_end[((40544u + 1408u) == PRO_SUBJ_TOTAL_WEIGHTS) ? 1 : -1];
 typedef char assert_ch_end[((800u + 11u) == PRO_SUBJ_TOTAL_CH) ? 1 : -1];
-typedef char assert_arena_fit[(PRO_SUBJ_BUF_A_BYTES >= (48u * 48u * 16u)) ? 1 : -1];
-typedef char assert_arena_b_fit[(PRO_SUBJ_BUF_B_BYTES >= (24u * 24u * 32u)) ? 1 : -1];
+#endif
+typedef char assert_arena_fit[(PRO_SUBJ_BUF_A_BYTES >= (48u * 48u * 16u / PRO_SUBJ_WIDTH_DIV)) ? 1 : -1];
+typedef char assert_arena_b_fit[(PRO_SUBJ_BUF_B_BYTES >= (24u * 24u * 32u / PRO_SUBJ_WIDTH_DIV)) ? 1 : -1];
 
 /* ============================================================================
  * 1. CRC32 & Quantization Helpers (Pure Integer, Zero UB, Zero div64)
@@ -86,6 +107,18 @@ static inline int8_t requant_i32_to_i8(int32_t acc,
                                        int32_t mult_q31,
                                        uint8_t shift,
                                        uint32_t relu) {
+#ifdef GFX_SUBJECT_PACKED_BENCH
+    /* A right shift of 31+s, s>=2, rounds at bit 30+s in the high
+     * word. The low product word then cannot affect the output. */
+    int32_t total;
+    if (relu && shift >= 2u && !__builtin_add_overflow(acc, bias, &total)) {
+        int32_t hi = (int32_t)(((int64_t)total * mult_q31) >> 32);
+        if (hi < 0) return 0;
+        unsigned s = shift > 30u ? 30u : shift;
+        uint32_t rounded = ((uint32_t)hi + (1u << (s-2))) >> (s-1);
+        return (int8_t)(rounded > 127 ? 127 : rounded);
+    }
+#endif
     int64_t sum = (int64_t)acc + (int64_t)bias;
     int64_t prod = sum * (int64_t)mult_q31;
     uint32_t total_shift = 31u + (uint32_t)((shift <= 30u) ? shift : 30u);
@@ -248,7 +281,43 @@ typedef struct ModelPtrs {
     const int32_t *biases;
     const int32_t *mults;
     const uint8_t *shifts;
+#ifdef GFX_SUBJECT_PACKED_BENCH
+    const uint32_t *packed;
+#endif
 } ModelPtrs;
+
+#ifdef GFX_SUBJECT_PACKED_BENCH
+static uint32_t pack_pair(const int8_t *x) {
+    return (uint16_t)x[0] | ((uint32_t)(uint16_t)x[1] << 16);
+}
+
+static void pack_filters(ProSubjCnnCtx *ctx) {
+    /* Eight stem filters. The first eight taps fit in four words per
+     * channel, within the unused stem slice of the existing packed array. */
+    const int8_t *stem = (const int8_t *)(ctx->model_base + SUBJ_OFF_WEIGHTS);
+    for (unsigned c = 0; c < 8; ++c)
+        for (unsigned i = 0; i < 4; ++i)
+            ctx->packed[4*c+i] = pack_pair(stem + 9*c + 2*i);
+    for (unsigned id = L_DS1_PW; id <= L_DS5_PW; id += 2) {
+        const LayerDesc *ld = k_layers + id;
+        const int8_t *src = (const int8_t *)(ctx->model_base + SUBJ_OFF_WEIGHTS + ld->w_off);
+        uint32_t *dst = ctx->packed + ld->w_off/2;
+        for (unsigned c = 0; c < ld->out_c; c += 4)
+            for (unsigned i = 0; i < ld->in_c; i += 2)
+                for (unsigned j = c; j < c+4; ++j)
+                    *dst++ = pack_pair(src+j*ld->in_c+i);
+    }
+}
+
+static inline int32_t dot_pair(uint32_t a, uint32_t b, int32_t acc) {
+#if defined(__arm__) && defined(__ARM_FEATURE_DSP)
+    return __builtin_arm_smlad(a, b, acc);
+#else
+    return acc + (int16_t)a*(int16_t)b + (int16_t)(a>>16)*(int16_t)(b>>16);
+#endif
+}
+
+#endif
 
 static void conv3x3_s2_stem(const int8_t    *in_img,
                             int8_t          *out,
@@ -266,7 +335,7 @@ static void conv3x3_s2_stem(const int8_t    *in_img,
             int32_t ix0 = (int32_t)(ox << 1) - 1;
             int8_t patch[9];
             uint32_t ky, kx, oc;
-            int8_t *dst_px = out + (((oy * 48u) + ox) * 16u);
+            int8_t *dst_px = out + (((oy * 48u) + ox) * ld->out_c);
 
             for (ky = 0u; ky < 3u; ++ky) {
                 int32_t iy = iy0 + (int32_t)ky;
@@ -281,13 +350,26 @@ static void conv3x3_s2_stem(const int8_t    *in_img,
                 }
             }
 
-            for (oc = 0u; oc < 16u; ++oc) {
+#ifdef GFX_SUBJECT_PACKED_BENCH
+            const uint32_t a = pack_pair(patch), b = pack_pair(patch+2);
+            const uint32_t d = pack_pair(patch+4), e = pack_pair(patch+6);
+#endif
+            for (oc = 0u; oc < ld->out_c; ++oc) {
                 const int8_t *w = w_base + (oc * 9u);
+#ifdef GFX_SUBJECT_PACKED_BENCH
+                const uint32_t *pairs = mp->packed + 4*oc;
+                int32_t acc = patch[8]*w[8];
+                acc = dot_pair(a, pairs[0], acc);
+                acc = dot_pair(b, pairs[1], acc);
+                acc = dot_pair(d, pairs[2], acc);
+                acc = dot_pair(e, pairs[3], acc);
+#else
                 int32_t acc = 0;
                 uint32_t k;
                 for (k = 0u; k < 9u; ++k) {
                     acc += (int32_t)patch[k] * (int32_t)w[k];
                 }
+#endif
                 dst_px[oc] = requant_i32_to_i8(acc, b_base[oc], m_base[oc], s_base[oc], 1u);
             }
         }
@@ -317,9 +399,26 @@ static void dw_conv3x3_i8(const int8_t    *in,
             int32_t ix0 = (int32_t)(ox * stride) - 1;
             int8_t *dst_px = out + (((oy * out_w) + ox) * ch);
 
+#ifdef GFX_SUBJECT_PACKED_BENCH
+            /* Boundary tests are identical across channels. Resolve them once
+             * per pixel. All compact depthwise stages have <= 64 channels. */
+            static const int8_t zero[64] = {0};
+            const int8_t *tap[9];
+            for (unsigned y = 0; y < 3; ++y) {
+                uint32_t iy = (uint32_t)iy0 + y;
+                for (unsigned x = 0; x < 3; ++x) {
+                    uint32_t ix = (uint32_t)ix0 + x;
+                    tap[3*y+x] = iy < in_h && ix < in_w ? in+(iy*in_w+ix)*ch : zero;
+                }
+            }
+#endif
             for (c = 0u; c < ch; ++c) {
                 const int8_t *w = w_base + (c * 9u);
                 int32_t acc = 0;
+#ifdef GFX_SUBJECT_PACKED_BENCH
+                for (unsigned k = 0; k < 9; ++k)
+                    acc += tap[k][c]*w[k];
+#else
                 uint32_t ky, kx;
 
                 for (ky = 0u; ky < 3u; ++ky) {
@@ -336,11 +435,42 @@ static void dw_conv3x3_i8(const int8_t    *in,
                                (int32_t)w[(ky * 3u) + kx];
                     }
                 }
+#endif
                 dst_px[c] = requant_i32_to_i8(acc, b_base[c], m_base[c], s_base[c], 1u);
             }
         }
     }
 }
+
+#ifdef GFX_SUBJECT_PACKED_BENCH
+/* Sign-extend pairs once, interleave four filters, then reuse each input pair.
+ * All five hidden GSCS pointwise layers have input depths divisible by eight,
+ * with at most 64 channels. Leave the odd five-output head on the generic path. */
+static void packed_pw(const int8_t *in, uint32_t spatial, const LayerDesc *ld,
+                      const ModelPtrs *mp, int8_t *out) {
+    uint32_t input[32];
+    for (unsigned p = 0; p < spatial; ++p) {
+        for (unsigned i = 0; i < ld->in_c; i += 2)
+            input[i/2] = pack_pair(in + i);
+        in += ld->in_c;
+        const uint32_t *w = mp->packed + ld->w_off/2;
+        for (unsigned c = 0; c < ld->out_c; c += 4) {
+            int32_t sums[4] = {0,0,0,0};
+#ifdef __clang__
+#pragma clang loop unroll_count(4)
+#endif
+            for (unsigned i = 0; i < ld->in_c/2u; ++i) {
+                for (unsigned j = 0; j < 4; ++j)
+                    sums[j] = dot_pair(input[i], *w++, sums[j]);
+            }
+            for (unsigned j = 0; j < 4; ++j) {
+                unsigned k = ld->ch_off + c + j;
+                *out++ = requant_i32_to_i8(sums[j], mp->biases[k], mp->mults[k], mp->shifts[k], 1u);
+            }
+        }
+    }
+}
+#endif
 
 static void pw_conv1x1_i8(const int8_t    *in,
                           uint32_t         spatial,
@@ -349,6 +479,12 @@ static void pw_conv1x1_i8(const int8_t    *in,
                           const ModelPtrs *mp,
                           int8_t          *out) {
     const LayerDesc *ld = &k_layers[layer_id];
+#ifdef GFX_SUBJECT_PACKED_BENCH
+    if (layer_id != L_HEAD) {
+        packed_pw(in, spatial, ld, mp, out);
+        return;
+    }
+#endif
     uint32_t in_c  = ld->in_c;
     uint32_t out_c = ld->out_c;
     const int8_t  *w_base = mp->weights + ld->w_off;
@@ -419,6 +555,9 @@ static uint32_t decode_and_nms(const int8_t     *head,
                                ProSubjDetection *cands,
                                ProSubjDetection *out_dets,
                                uint32_t          max_dets) {
+#ifdef GFX_SUBJECT_SPECIALIST_BENCH
+    (void)class_mask;
+#endif
     uint8_t used[PRO_SUBJ_GRID_W * PRO_SUBJ_GRID_H];
     uint32_t n_cand = 0u;
     uint32_t gy, gx;
@@ -427,9 +566,15 @@ static uint32_t decode_and_nms(const int8_t     *head,
         for (gx = 0u; gx < PRO_SUBJ_GRID_W; ++gx) {
             const int8_t *cell = head + (((gy * PRO_SUBJ_GRID_W) + gx) * PRO_SUBJ_HEAD_CH);
             int32_t obj = (int32_t)cell[0];
+#ifdef GFX_SUBJECT_SPECIALIST_BENCH
+            /* A specialist has no class logits. Rank by objectness alone. */
+            int32_t best_cls_q = obj;
+            uint32_t best_c = 0u;
+#else
             int32_t best_cls_q = -129;
             uint32_t best_c = 0u;
             uint32_t c;
+#endif
             int32_t cx_q, cy_q, bw_q, bh_q;
             int32_t x1, y1, x2, y2;
             int32_t combined;
@@ -437,6 +582,7 @@ static uint32_t decode_and_nms(const int8_t     *head,
             if (obj < (int32_t)obj_thresh_q) {
                 continue;
             }
+#ifndef GFX_SUBJECT_SPECIALIST_BENCH
             for (c = 0u; c < PRO_SUBJ_NUM_CLASSES; ++c) {
                 if ((class_mask & (uint8_t)(1u << c)) == 0u) {
                     continue;
@@ -449,12 +595,12 @@ static uint32_t decode_and_nms(const int8_t     *head,
             if (best_cls_q <= 0) {
                 continue;
             }
-
+#endif
             /* Decode center & size in [0..1536] normalized grid units. */
-            cx_q = (int32_t)((gx * 256u) + 128u) + ((int32_t)cell[7] * 2);
-            cy_q = (int32_t)((gy * 256u) + 128u) + ((int32_t)cell[8] * 2);
-            bw_q = 384 + ((int32_t)cell[9] * 9);
-            bh_q = 384 + ((int32_t)cell[10] * 9);
+            cx_q = (int32_t)((gx * 256u) + 128u) + ((int32_t)cell[PRO_SUBJ_HEAD_CH - 4u] * 2);
+            cy_q = (int32_t)((gy * 256u) + 128u) + ((int32_t)cell[PRO_SUBJ_HEAD_CH - 3u] * 2);
+            bw_q = 384 + ((int32_t)cell[PRO_SUBJ_HEAD_CH - 2u] * 9);
+            bh_q = 384 + ((int32_t)cell[PRO_SUBJ_HEAD_CH - 1u] * 9);
             if (cx_q < 0) cx_q = 0; else if (cx_q > 1536) cx_q = 1536;
             if (cy_q < 0) cy_q = 0; else if (cy_q > 1536) cy_q = 1536;
             if (bw_q < 32) bw_q = 32; else if (bw_q > 1536) bw_q = 1536;
@@ -583,11 +729,20 @@ int32_t gfx_pro_subject_cnn_load_model(ProSubjCnnCtx *ctx,
     if (hdr->total_bytes != PRO_SUBJ_MODEL_EXACT_BYTES) {
         return (int32_t)PRO_SUBJ_ERR_BAD_SIZE;
     }
+#ifdef GFX_SUBJECT_SPECIALIST_BENCH
+    if (hdr->flags < 3u || hdr->flags > 5u) {
+        return (int32_t)PRO_SUBJ_ERR_BAD_TOPOLOGY;
+    }
+#endif
     if (hdr->input_w != PRO_SUBJ_IN_W || hdr->input_h != PRO_SUBJ_IN_H ||
         hdr->grid_w != PRO_SUBJ_GRID_W || hdr->grid_h != PRO_SUBJ_GRID_H ||
         hdr->num_classes != PRO_SUBJ_NUM_CLASSES || hdr->head_ch != PRO_SUBJ_HEAD_CH ||
-        hdr->ch[0] != 16u || hdr->ch[1] != 32u || hdr->ch[2] != 64u ||
-        hdr->ch[3] != 96u || hdr->ch[4] != 128u || hdr->ch[5] != 128u) {
+        hdr->ch[0] != k_layers[L_STEM].out_c ||
+        hdr->ch[1] != k_layers[L_DS1_PW].out_c ||
+        hdr->ch[2] != k_layers[L_DS2_PW].out_c ||
+        hdr->ch[3] != k_layers[L_DS3_PW].out_c ||
+        hdr->ch[4] != k_layers[L_DS4_PW].out_c ||
+        hdr->ch[5] != k_layers[L_DS5_PW].out_c) {
         return (int32_t)PRO_SUBJ_ERR_BAD_TOPOLOGY;
     }
 
@@ -598,6 +753,9 @@ int32_t gfx_pro_subject_cnn_load_model(ProSubjCnnCtx *ctx,
 
     ctx->model_base     = raw;
     ctx->model_bytes    = blob_bytes;
+#ifdef GFX_SUBJECT_PACKED_BENCH
+    pack_filters(ctx);
+#endif
     ctx->obj_thresh_q   = hdr->default_obj_q;
     ctx->nms_iou_pct    = (hdr->default_nms_pct >= 1u && hdr->default_nms_pct <= 99u)
                               ? hdr->default_nms_pct
@@ -660,38 +818,43 @@ int32_t gfx_pro_subject_cnn_detect(ProSubjCnnCtx    *ctx,
         return 0;
     }
 
+#ifdef GFX_SUBJECT_PACKED_BENCH
+    mp.packed = ctx->packed;
+#endif
     mp.weights = (const int8_t  *)(ctx->model_base + SUBJ_OFF_WEIGHTS);
     mp.biases  = (const int32_t *)(ctx->model_base + SUBJ_OFF_BIASES);
     mp.mults   = (const int32_t *)(ctx->model_base + SUBJ_OFF_MULTS);
     mp.shifts  = (const uint8_t *)(ctx->model_base + SUBJ_OFF_SHIFTS);
 
-    buf_a = (int8_t *)arena;                        /* 36,864 B */
-    buf_b = (int8_t *)(arena + PRO_SUBJ_BUF_A_BYTES); /* 18,432 B */
+    /* Dimensions in the comments below refer to GSC1. GSCS halves hidden
+     * channels and uses the same spatial sizes with a 5-channel head. */
+    buf_a = (int8_t *)arena;
+    buf_b = (int8_t *)(arena + PRO_SUBJ_BUF_A_BYTES);
 
-    /* Downsample input Y plane into buf_b (96x96 = 9,216 B <= 18,432 B) */
+    /* Downsample luma into buf_b. Both variants hold at least 9,216 bytes. */
     downsample_y_to_96x96(y_plane, src_w, src_h, src_stride, buf_b);
 
     /* Stem: buf_b (96x96x1) -> buf_a (48x48x16 = 36,864 B) */
     conv3x3_s2_stem(buf_b, buf_a, &mp);
 
     /* DS-1: dw buf_a -> buf_b (24x24x16 = 9,216 B); pw buf_b -> buf_a (24x24x32 = 18,432 B) */
-    dw_conv3x3_i8(buf_a, 48u, 48u, 16u, 2u, L_DS1_DW, &mp, buf_b);
+    dw_conv3x3_i8(buf_a, 48u, 48u, k_layers[L_STEM].out_c, 2u, L_DS1_DW, &mp, buf_b);
     pw_conv1x1_i8(buf_b, 24u * 24u, L_DS1_PW, 1u, &mp, buf_a);
 
     /* DS-2: dw buf_a -> buf_b (12x12x32 = 4,608 B); pw buf_b -> buf_a (12x12x64 = 9,216 B) */
-    dw_conv3x3_i8(buf_a, 24u, 24u, 32u, 2u, L_DS2_DW, &mp, buf_b);
+    dw_conv3x3_i8(buf_a, 24u, 24u, k_layers[L_DS1_PW].out_c, 2u, L_DS2_DW, &mp, buf_b);
     pw_conv1x1_i8(buf_b, 12u * 12u, L_DS2_PW, 1u, &mp, buf_a);
 
     /* DS-3: dw buf_a -> buf_b (6x6x64 = 2,304 B); pw buf_b -> buf_a (6x6x96 = 3,456 B) */
-    dw_conv3x3_i8(buf_a, 12u, 12u, 64u, 2u, L_DS3_DW, &mp, buf_b);
+    dw_conv3x3_i8(buf_a, 12u, 12u, k_layers[L_DS2_PW].out_c, 2u, L_DS3_DW, &mp, buf_b);
     pw_conv1x1_i8(buf_b, 6u * 6u, L_DS3_PW, 1u, &mp, buf_a);
 
     /* DS-4: dw buf_a -> buf_b (6x6x96 = 3,456 B); pw buf_b -> buf_a (6x6x128 = 4,608 B) */
-    dw_conv3x3_i8(buf_a, 6u, 6u, 96u, 1u, L_DS4_DW, &mp, buf_b);
+    dw_conv3x3_i8(buf_a, 6u, 6u, k_layers[L_DS3_PW].out_c, 1u, L_DS4_DW, &mp, buf_b);
     pw_conv1x1_i8(buf_b, 6u * 6u, L_DS4_PW, 1u, &mp, buf_a);
 
     /* DS-5: dw buf_a -> buf_b (6x6x128 = 4,608 B); pw buf_b -> buf_a (6x6x128 = 4,608 B) */
-    dw_conv3x3_i8(buf_a, 6u, 6u, 128u, 1u, L_DS5_DW, &mp, buf_b);
+    dw_conv3x3_i8(buf_a, 6u, 6u, k_layers[L_DS4_PW].out_c, 1u, L_DS5_DW, &mp, buf_b);
     pw_conv1x1_i8(buf_b, 6u * 6u, L_DS5_PW, 1u, &mp, buf_a);
 
     /* Head: pw buf_a (6x6x128) -> buf_b (6x6x11 = 396 B), linear output */

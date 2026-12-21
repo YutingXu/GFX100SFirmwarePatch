@@ -51,11 +51,14 @@ Status labels reflect actual build/test state:
 
 ### Focus & Assist
 
+[Follow autofocus from live view to capture](docs/AF_SYSTEM.md), including which changes run on the camera and how the offline detectors perform.
+
 | Feature | Status | Technical Notes |
 |---|---|---|
 | **Core 3 PDAF Curve Bounds Guard** | Verified on Hardware | Defensive bounds guard on `paf_sub0/1` (`0x0254650C`) preventing invalid PDAF curve panics. |
 | **AF / Eye-AF / 3A / CDAF / Pre-Defect Turbo** | Wired / Field Test | `TSK_CHASE` KCF/FFT kernels, `3A` gain scale, Eye5 + `TSK_FACE` smoothing, 117-zone CDAF peak/init, and 10/12-bit pre-defect hooks. |
-| **Subject Detection (CNN Engine + KCF Tuning)** | Wired / Field Test | Freestanding ARMv7-A `SMLAD` INT8 depthwise-separable Tiny-CNN engine (`pro_subject_cnn.{h,c}`, 6 classes, `< 49 KiB` CRC32 `GSC1` blob format, `55,296 B` static `.bss` arena, `0` NEON, `~13.5 ms` analytical @ 600 MHz) wired into `0x0253CB10` + `0x025B2858`. **No trained `GSC1` weights are bundled yet**; without a loaded blob, it cleanly falls back to tuned `TSK_CHASE` KCF ridge damping and suppresses false human-pupil searches in `VEHICLE` mode. |
+| **[Frontal Eye-AF experiments](docs/EYE_AF.md)** | Experimental, opt-in | Add `--eye-window 36` and/or `--eye-retry` to a stills or full build. Defaults remain 40 pixels with retry off. |
+| **[CNN subject detection](docs/SUBJECT_CNN.md)** | Offline evaluation | The 96 × 96 INT8 detector runs on emulated ARMv7. The experimental weights failed the labeled photo test. No model is bundled or loaded by the patcher. Existing KCF tracking settings are unchanged. |
 | **Pro Fn Shortcuts (`IDs 110..118`)** | Wired / Field Test | Hook on Fn dispatch (`0x020DEBC8`) passing stock IDs `0..109` straight through while handling custom Bulb/Snap/Pro shortcuts. |
 
 ### Display & Interface
@@ -168,4 +171,4 @@ GFX100SFirmwarePatch/
 
 - Released under **[GPL-3.0-only](LICENSE)**. See [NOTICE.md](NOTICE.md) for attribution and scope.
 - Built on open camera firmware research, including `justjake/fujimod` and `FujiHack`.
-- Community inspiration credited to `xlxsui/gfx100s-firmware`.
+- Thanks to [xlxsui](https://github.com/xlxsui/gfx100s-firmware) for the smaller eye-search window and missing-eye retry strategy.

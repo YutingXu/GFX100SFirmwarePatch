@@ -43,7 +43,23 @@ extern "C" {
  * 1. Model Format & Network Constants (`GSC1`)
  * ============================================================================ */
 
+/* Only the offline benchmark defines this flag. GSCS and GSC1 cannot
+ * be interchanged. A GSCS box is local to one selected camera mode. */
+#ifdef GFX_SUBJECT_SPECIALIST_BENCH
+#define PRO_SUBJ_MODEL_MAGIC      0x53435347u /* "GSCS" little-endian */
+#define PRO_SUBJ_WIDTH_DIV        2u
+#define PRO_SUBJ_NUM_CLASSES      1u
+#define PRO_SUBJ_HEAD_CH          5u /* objectness, cx, cy, w, h */
+#define PRO_SUBJ_TOTAL_WEIGHTS    11248u
+#define PRO_SUBJ_TOTAL_CH         405u
+#else
 #define PRO_SUBJ_MODEL_MAGIC      0x31435347u /* "GSC1" little-endian */
+#define PRO_SUBJ_WIDTH_DIV        1u
+#define PRO_SUBJ_NUM_CLASSES      6u
+#define PRO_SUBJ_HEAD_CH          11u /* objectness, six classes, cx, cy, w, h */
+#define PRO_SUBJ_TOTAL_WEIGHTS    41952u
+#define PRO_SUBJ_TOTAL_CH         811u
+#endif
 #define PRO_SUBJ_MODEL_VERSION    1u
 #define PRO_SUBJ_MAX_MODEL_BYTES  65536u      /* Strict < 64 KiB budget */
 
@@ -54,21 +70,16 @@ extern "C" {
 #define PRO_SUBJ_GRID_W           6u
 #define PRO_SUBJ_GRID_H           6u
 
-#define PRO_SUBJ_NUM_CLASSES      6u
-#define PRO_SUBJ_HEAD_CH          11u /* [0]=obj, [1..6]=cls, [7..10]=cx,cy,w,h */
-
 #define PRO_SUBJ_NUM_LAYERS       12u
-#define PRO_SUBJ_TOTAL_WEIGHTS    41952u
-#define PRO_SUBJ_TOTAL_CH         811u
-#define PRO_SUBJ_SHIFT_PAD_BYTES  812u /* align4(811) */
+#define PRO_SUBJ_SHIFT_PAD_BYTES  ((PRO_SUBJ_TOTAL_CH + 3u) & ~3u)
 #define PRO_SUBJ_MODEL_EXACT_BYTES \
     (64u + PRO_SUBJ_TOTAL_WEIGHTS + (PRO_SUBJ_TOTAL_CH * 8u) + PRO_SUBJ_SHIFT_PAD_BYTES)
-/* = 49,316 bytes */
+/* 49,316 bytes for GSC1 or 14,960 bytes for GSCS */
 
 /* Ping-pong activation scratch arena (caller-supplied, 4-byte aligned). */
-#define PRO_SUBJ_BUF_A_BYTES      (48u * 48u * 16u) /* 36,864 B */
-#define PRO_SUBJ_BUF_B_BYTES      (24u * 24u * 32u) /* 18,432 B */
-#define PRO_SUBJ_ARENA_BYTES      (PRO_SUBJ_BUF_A_BYTES + PRO_SUBJ_BUF_B_BYTES) /* 55,296 B */
+#define PRO_SUBJ_BUF_A_BYTES      (48u * 48u * 16u / PRO_SUBJ_WIDTH_DIV)
+#define PRO_SUBJ_BUF_B_BYTES      (24u * 24u * 32u / PRO_SUBJ_WIDTH_DIV)
+#define PRO_SUBJ_ARENA_BYTES      (PRO_SUBJ_BUF_A_BYTES + PRO_SUBJ_BUF_B_BYTES)
 
 #define PRO_SUBJ_MAX_DETECTIONS   8u
 #define PRO_SUBJ_DEFAULT_OBJ_Q    24
@@ -119,10 +130,10 @@ typedef struct ProSubjModelHeader {
     uint8_t  grid_h;
     uint8_t  num_classes;
     uint8_t  head_ch;
-    uint8_t  ch[6];           /* {16, 32, 64, 96, 128, 128} */
+    uint8_t  ch[6];           /* Hidden widths for the selected layout */
     int8_t   default_obj_q;   /* Recommended objectness threshold */
     uint8_t  default_nms_pct; /* Recommended IoU NMS threshold (1..99) */
-    uint32_t flags;           /* Reserved (0) */
+    uint32_t flags;           /* GSC1 reserved (0), GSCS subject mode (3..5) */
     uint8_t  reserved[28];    /* Zero-padded to 64 B */
 } ProSubjModelHeader;
 
@@ -132,7 +143,7 @@ typedef struct ProSubjDetection {
     uint16_t w;        /* Box width in source frame pixels */
     uint16_t h;        /* Box height in source frame pixels */
     uint16_t score;    /* Confidence 0..1000 (monotonic w/ obj+cls logit) */
-    uint8_t  cls_id;   /* ProSubjClass (0..5) */
+    uint8_t  cls_id;   /* GSC1 ProSubjClass, GSCS local class 0 */
     uint8_t  reserved;
 } ProSubjDetection;
 
@@ -145,6 +156,13 @@ typedef struct ProSubjCnnCtx {
     int8_t         obj_thresh_q;    /* INT8 objectness logit threshold */
     uint8_t        nms_iou_pct;     /* Greedy NMS IoU threshold (1..99) */
     uint8_t        reserved;
+#ifdef GFX_SUBJECT_PACKED_BENCH
+#ifndef GFX_SUBJECT_SPECIALIST_BENCH
+#error "Packed benchmark requires the GSCS research build"
+#endif
+    /* Offline only. Keep this context off the camera task stack. */
+    uint32_t packed[PRO_SUBJ_TOTAL_WEIGHTS / 2u];
+#endif
 } ProSubjCnnCtx;
 
 /* ============================================================================
@@ -173,7 +191,7 @@ void gfx_pro_subject_cnn_configure(ProSubjCnnCtx *ctx,
 /*
  * Run full end-to-end detection on an 8-bit grayscale Y plane (`src_w x src_h`,
  * row stride `src_stride >= src_w`).
- *   - `arena`: caller-provided scratch buffer, 4-byte aligned, >= 55,296 B.
+ *   - `arena`: caller-provided scratch buffer, 4-byte aligned, >= PRO_SUBJ_ARENA_BYTES.
  *   - `out_dets`: receives up to `max_dets` boxes sorted by descending score.
  *   - Returns number of detections (>= 0) on success, or negative ProSubjStatus.
  */
