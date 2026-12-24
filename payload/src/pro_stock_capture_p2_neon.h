@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef GFX100S_PRO_STOCK_CAPTURE_P2_NEON_H
 #define GFX100S_PRO_STOCK_CAPTURE_P2_NEON_H
 
@@ -180,7 +181,7 @@ void gfx_pro_predefect_10bit_stock_hook(const void *ctx,
 #define PRO_JPEG_HDR_MODE_MAX_Q99     2u
 #define PRO_JPEG_HDR_MODE_ULTRA_HDR   3u
 #define PRO_JPEG_HDR_MODE_HLG_HIF     4u
-#define PRO_JPEG_HDR_MODE_Q99_HDR_HIF 5u
+#define PRO_JPEG_HDR_MODE_PQ_HIF 5u
 
 /* Stock 0x03adfd7c / 0x03ae0ac0 20-byte RC parameter entry returned by 0x042f4de8 */
 typedef struct ProJpegRcStockParam20 {

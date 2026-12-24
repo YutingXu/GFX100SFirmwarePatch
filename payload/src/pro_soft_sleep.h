@@ -1,7 +1,7 @@
 /*
  * GFX100S (Firmware 2.13) DRAM-Preserving Soft-Sleep Engine (`pro_soft_sleep.h`)
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Intercepts ONLY the stock Auto Power Off inactivity timeout (`0xA002` ->
  * `TSK_UI` FSM 0 Symbol 42) so RAM-booted patched firmware transitions into
@@ -12,9 +12,9 @@
  * cores idling in ThreadX `WFI`) instead of cutting LPDDR4 DRAM power via
  * `TSK_SYSCONT` -> `0x011D9FE4` and cold-booting stock NAND flash.
  *
- * Wakes in < 0.5 s on Shutter `S1` half-press (passing `S1` straight through
- * so AF/AE metering engages immediately) or any physical button, command dial,
- * eye-sensor, or playback button routed to `TSK_UI`.
+ * A successful panel-on enqueue passes `S1` through for metering. A rejected
+ * wake consumes the input and waits for a fresh wake event. Queue acceptance
+ * alone cannot establish that the physical panel turned on.
  *
  * STRICT HARDWARE & SAFETY LAWS (IMMUTABLE):
  *   1. VFPv4-D16 / Pure Integer ONLY:
@@ -22,9 +22,8 @@
  *      - ZERO libc / `*UND*`, ZERO 64-bit EABI division (`__aeabi_uldivmod`)
  *      - ZERO NAND/NOR flash writes, ZERO stock BKUP NVRAM writes
  *   2. Physical ON/OFF Switch Invariant:
- *      - `KEY_POWER` (`ev_id == 6` / `0x2004`, FSM 0 Symbol 2, reason flag
- *        `0x01CC0036`) ALWAYS executes 100% untouched stock cold power-off,
- *        both when awake AND if flipped to OFF while soft-sleeping.
+ *      - Keep stock event delivery for both edges. Stock maps 6 with release
+ *        modifier or 0x2004 to FSM 0 symbol 2 and unmodified 6 to symbol 3.
  *   3. Critical Low-Battery & Thermal Cutoff Invariant:
  *      - `UI_EVT_TO_BATTERY_END` (`0xA00B`) and `PWBTEMP_LIMIT` (`0xA05D`)
  *        (FSM 0 Symbol 14 -> `UI_MODE_ACT_FORCE_POWOFF = 20`), active-slot
@@ -34,10 +33,12 @@
  *        cold power-off — including automatic mid-sleep `ACT_FORCE_POWOFF (20)`
  *        escalation if battery or temperature crosses a limit while sleeping.
  *   4. SD Card Sync, Capture & Lens Safety Invariant:
- *      - Active SD card write (`REC_CONT_CRD_STORING_F` across Slot 1 / Slot 2),
+ *      - A verified active SD write (test HAL only on 2.13),
  *        active still capture / burst / bulb / sub-dialog (`0x01F51394 != -1`),
  *        active movie recording, or `UI_SUBMODE_LOCK` ALWAYS defers Soft-Sleep
  *        and re-arms the stock Auto Power Off timer (`0x020AF1A8`).
+ *      - If storage activity is unknown, leave timeout handling to stock.
+ *        Awake physical OFF events do not consult the storage snapshot.
  */
 
 #ifndef GFX100S_PRO_SOFT_SLEEP_H
@@ -126,11 +127,8 @@ extern "C" {
 #define PRO_SS_LCDEVF_STATE_ON              2u
 #define PRO_SS_LCDEVF_STATE_POWERDOWN       6u
 
-/* Stock SD Card Write / Media Storing & Movie Recording Busy Flags (Read-Only) */
-#define PRO_SS_FW_CRD_STORING_SLOT1_ADDR    0x0186DA30u /* u8 REC_CONT_CRD_STORING_F slot 0 */
-#define PRO_SS_FW_CRD_STORING_SLOT2_ADDR    0x0186DC80u /* u8 REC_CONT_CRD_STORING_F slot 1 */
-#define PRO_SS_FW_CRD_STORING_MIR1_ADDR     0x01C76D2Cu /* u8 RECCONT mirror slot 0 */
-#define PRO_SS_FW_CRD_STORING_MIR2_ADDR     0x01C76F7Cu /* u8 RECCONT mirror slot 1 */
+/* Stock 2.13 provides no verified all-writes-drained predicate here. */
+#define PRO_SS_SD_UNKNOWN                   0xFFu
 /* Verified Movie Switch & Active Recording State (#399: 0x01C65B6C was eMfexpandmagVal!) */
 #define PRO_SS_FW_MOVIE_SW_WORD_ADDR        0x01CBF518u /* u32 TSK_UI keymask, bit 26 = MOVIE */
 #define PRO_SS_FW_MOVIE_SW_BIT              0x04000000u
@@ -219,14 +217,16 @@ enum {
 typedef enum GfxProSoftSleepState {
     PRO_SS_STATE_AWAKE         = 0, /* Normal operation */
     PRO_SS_STATE_SLEEPING      = 1, /* DRAM-preserving Soft-Sleep active */
-    PRO_SS_STATE_COLD_SHUTDOWN = 2  /* Escalated / passed through to stock cold off */
+    PRO_SS_STATE_COLD_SHUTDOWN = 2, /* Escalated / passed through to stock cold off */
+    PRO_SS_STATE_ENTERING      = 3  /* Waiting for the panel-off enqueue result */
 } GfxProSoftSleepState;
 
 typedef enum GfxProSoftSleepApoAction {
     PRO_SS_APO_ENTERED_SOFT_SLEEP = 0, /* Intercepted 0xA002 -> Soft-Sleep active */
     PRO_SS_APO_ALREADY_SLEEPING   = 1, /* Idempotent no-op (already sleeping) */
     PRO_SS_APO_DEFERRED_BUSY      = 2, /* Busy (SD/capture/movie/UI) -> timer re-armed */
-    PRO_SS_APO_PASSTHROUGH_COLD   = 3  /* Disabled or unsafe -> 100% stock cold off */
+    PRO_SS_APO_PASSTHROUGH_COLD   = 3, /* Disabled or unsafe -> stock timeout handler */
+    PRO_SS_APO_SUPERSEDED         = 4  /* Shutdown or another transition owns the state */
 } GfxProSoftSleepApoAction;
 
 typedef enum GfxProSoftSleepEventAction {
@@ -235,7 +235,8 @@ typedef enum GfxProSoftSleepEventAction {
     PRO_SS_EV_WAKE_PASSTHROUGH    = 2, /* Instant wake + pass event (e.g. S1/PLAY/EYE) */
     PRO_SS_EV_WAKE_SWALLOW        = 3, /* Instant wake + swallow wake-only tap */
     PRO_SS_EV_COLD_OFF_SWITCH     = 4, /* Physical ON/OFF switch -> stock cold off! */
-    PRO_SS_EV_COLD_OFF_CRITICAL   = 5  /* Battery/thermal critical -> stock cold off! */
+    PRO_SS_EV_COLD_OFF_CRITICAL   = 5, /* Battery/thermal critical -> stock cold off! */
+    PRO_SS_EV_WAKE_REJECTED       = 6  /* No wake commit. Consume this input only. */
 } GfxProSoftSleepEventAction;
 
 typedef enum GfxProSoftSleepBypassReason {
@@ -244,7 +245,9 @@ typedef enum GfxProSoftSleepBypassReason {
     PRO_SS_BYPASS_PHYSICAL_SWITCH = 2,
     PRO_SS_BYPASS_LOW_BATTERY     = 3,
     PRO_SS_BYPASS_THERMAL_LIMIT   = 4,
-    PRO_SS_BYPASS_UNSUPPORTED_UI  = 5
+    PRO_SS_BYPASS_UNSUPPORTED_UI  = 5,
+    PRO_SS_BYPASS_SD_UNKNOWN      = 6,
+    PRO_SS_BYPASS_PANEL_REJECTED  = 7
 } GfxProSoftSleepBypassReason;
 
 /* =========================================================================
@@ -265,7 +268,7 @@ typedef struct GfxProSoftSleepHwSnapshot {
     uint8_t  ui_mode;                 /* 0x01CBFC98 (3=REC, 4=PLAY, 5=SETUP_REC, 6=SETUP_PLAY) */
     uint8_t  ui_submode_lock;         /* 0x01CBFCA2 (!=0 during submode transition) */
     uint8_t  key_power_off_latched;   /* 0x01CC0036 (!=0 when physical OFF switch used) */
-    uint8_t  sd_write_active;         /* REC_CONT_CRD_STORING_F (Slot 1 | Slot 2) */
+    uint8_t  sd_write_active;         /* 0 = idle, 1 = busy, PRO_SS_SD_UNKNOWN = unverified */
     uint8_t  movie_rec_active;        /* 1 when movie state != idle (0 / 12) */
     uint8_t  ui_mode_busy;            /* 1 when stock mode idle check != -1 or BT hold */
     uint8_t  lcd_panel_on;            /* 0x018A4186 (1 = Rear LCD active before sleep) */
@@ -287,7 +290,7 @@ typedef struct GfxProSoftSleepHalOps {
     void (*read_snapshot)(uint8_t apo_ui_mode, GfxProSoftSleepHwSnapshot *out);
     int  (*call_stock_apo_handler)(uint8_t apo_ui_mode);
     void (*rearm_apo_timer)(void);
-    int  (*lcdevf_set_power)(uint32_t target, uint32_t state);
+    int  (*lcdevf_set_power)(uint32_t target, uint32_t state); /* 0 = queued */
     void (*set_studio_eco)(int enable);
     void (*trigger_stock_cold_powoff)(uint8_t bypass_reason);
     void (*request_toplcd_refresh)(void);

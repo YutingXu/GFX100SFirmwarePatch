@@ -1,13 +1,14 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * GFX100S Pro Firmware Suite (v0.1) — WM8962 Hardware Codec RAM-Mirror Unlocks
+ * GFX100S Pro Firmware Suite (v0.1) — WM8962 Microphone Limiter & Gain Values
  * & D0..D15-Safe NEON 24-bit 48 kHz LPCM Post-Capture DSP Engine.
  *
  * Strictly freestanding ARMv7 Cortex-A7 (`-Os -mfpu=vfpv3-d16 -mfloat-abi=softfp`):
  *   - ZERO D16..D31 / Q8..Q15 registers (ThreadX context-switch safe!)
  *   - ZERO libc / malloc / float / libm / __aeabi_ldivmod / __aeabi_uldivmod
- *   - ZERO flash / BKUP writes (all codec tuning writes strictly to volatile
- *     SDRAM EEPROM mirror `*(u8**)0x018C3CF0` or live WM8962 SPI registers,
- *     with full stock snapshot & restore!)
+ *   - ZERO flash / BKUP writes. Chip values are replaced on their way to the
+ *     chip. Stock's parameter copy `*(u8**)0x018C3CF0` is only read, because
+ *     stock's service functions save the whole copy to flash.
  *   - Strict DCCIMVAC on unaligned head/tail 64 B DMA cache lines
  *
  * Binary-verified GFX100S v2.13 addresses (`stock v2.13 RAM`):
@@ -48,12 +49,12 @@ typedef int64_t  i64;
 
 #define PRO_AUD_FW_CODEC_RW_ADDR        0x01291EF8u /* i32 wm8962_rw(u16 reg, u16 *val) — SPI bus 0, task-context ONLY (blocking loops!) */
 #define PRO_AUD_FW_LIVE_SYNC_ADDR       0x01295BBCu /* void sync_with_cb(void (**cb_slot)(void)) — TAKES r0 PTR, DO NOT CALL AS void(void)! */
-#define PRO_AUD_FW_APPLY_INT_GAIN_ADDR  0x01294934u /* void apply_int_gain_drc(i32 int_lvl) [-1..25], checks +0xF63==0 */
-#define PRO_AUD_FW_APPLY_INT_WIND_ADDR  0x012944F4u /* void apply_int_wind_lowcut(void), checks +0xF5D/+0xF5E */
-#define PRO_AUD_FW_APPLY_EXT_GAIN_ADDR  0x01294AF4u /* void apply_ext_gain_drc(i32 ext_lvl) [-1..25], checks +0xF63==1 */
-#define PRO_AUD_FW_APPLY_EXT_WIND_ADDR  0x012946C4u /* void apply_ext_wind_lowcut(void), checks +0xF5D/+0xF5E */
+#define PRO_AUD_FW_INT_LIMITER_ADDR     0x01292B10u /* void (void), writes all five limiter registers of the internal mic */
+#define PRO_AUD_FW_SEND_INT_LEVEL_ADDR  0x01291624u /* i32 (i32 level), stock's message to TSK_AUDIO for a new level */
+#define PRO_AUD_FW_SEND_EXT_LEVEL_ADDR  0x01291634u /* the same for the external input */
+#define PRO_AUD_FW_REC_LINK_ADDR        0x02F3BDECu /* u32, the open clip's context, or 0 or all ones */
 #define PRO_AUD_FW_TSK_AUDIO_CTX_ADDR   0x01CA9670u /* TSK_AUDIO runtime struct */
-#define PRO_AUD_FW_EEPROM_PTR_ADDR      0x018C3CF0u /* u8 ** -> writable SDRAM EEPROM mirror */
+#define PRO_AUD_FW_EEPROM_PTR_ADDR      0x018C3CF0u /* u8 ** -> stock's parameter copy, read only here */
 #define PRO_AUD_FW_METER_CB_PTR_ADDR    0x018C29FCu /* void (**cb)(u32 bar_r, u32 bar_l) */
 #define PRO_AUD_FW_LPCM_HOOK_ADDR       0x0129B7DCu /* In-loop 24-bit packed stereo RX peak scan (NOT a function entry!) */
 #define PRO_AUD_FW_I2S0_MMIO_BASE       0xFFF4F000u /* XP4 I2S0 (WM8962) */
@@ -111,7 +112,7 @@ typedef int64_t  i64;
 #define WM8962_PGA_CODE_MAX             0x3Fu   /* +24.00 dB (64 steps x 0.75 dB) */
 #define WM8962_PGA_CODE_0DB             0x1Fu   /*  0.00 dB */
 
-/* Verified writable SDRAM EEPROM mirror offsets (base = *(u8**)0x018C3CF0) */
+/* Offsets in stock's parameter copy (base = *(u8**)0x018C3CF0), never written here */
 #define PRO_AUD_EEP_EXT_LINE_PGA_BASE   0x14440u /* 25 bytes (0x14440..0x14458) */
 #define PRO_AUD_EEP_EXT_LINE_DRC4_BASE  0x1446Bu /* 25 bytes (0x1446B..0x14483) */
 #define PRO_AUD_EEP_EXT_LINE_DRC_BASE   0x14484u /* 10 bytes (0x14484..0x1448D: DRC1..5) */
@@ -173,39 +174,19 @@ typedef enum {
 
 /* Hardware callbacks (pass NULL for defaults, or mock in unit tests/Dynarmic) */
 typedef i32  (*ProWm8962RwFn)(u16 reg, u16 *val);
-typedef void (*ProWm8962SyncFn)(void);
 typedef void (*ProAudMeterCbFn)(u32 bar_r, u32 bar_l);
 
 typedef struct {
-    u8             *eeprom_mirror;  /* Writable SDRAM EEPROM mirror base (0x018C3CF0) */
-    u32             eeprom_size;    /* Mirror size in bytes (must be >= PRO_AUD_EEP_MIN_SIZE) */
     ProWm8962RwFn   codec_rw;       /* WM8962 SPI read/write (stock 0x01291ef8) */
-    ProWm8962SyncFn live_sync;      /* Optional live DRC/DSP2 reload (stock 0x01295bbc) */
     ProAudMeterCbFn meter_cb;       /* Optional 20-bar UI meter callback */
 } ProWm8962Ops;
 
 /* ============================================================================
- * 3. WM8962 RAM-Mirror Snapshot & Live Unlock State (Zero Flash Writes!)
+ * 3. WM8962 Headphone Mixer State & Chip Values
  * ============================================================================ */
 
-#define PRO_AUD_SNAP_MAGIC              0x574D3839u /* "WM89" */
-
 typedef struct {
-    u32 magic;
-    u8  snapshot_taken;
-    u8  soft_knee_active;
-    u8  fine_pga_active;
     u8  analog_sidetone_active;
-
-    /* Saved stock SDRAM EEPROM mirror slices for exact 1-click restore */
-    u8  stock_ext_mic_pga[PRO_AUD_GAIN_STEPS];
-    u8  stock_ext_line_pga[PRO_AUD_GAIN_STEPS];
-    u8  stock_int_drc4[PRO_AUD_GAIN_STEPS];
-    u8  stock_ext_mic_drc4[PRO_AUD_GAIN_STEPS];
-    u8  stock_ext_line_drc4[PRO_AUD_GAIN_STEPS];
-    u8  stock_int_drc[15];
-    u8  stock_ext_mic_drc[10];
-    u8  stock_ext_line_drc[10];
 
     /* Saved stock WM8962 Headphone Mixer registers (R99..R103) for clickless restore */
     u16 stock_hpmix_ctrl1;   /* R99  (0x0063) MIXER_ENABLES */
@@ -219,6 +200,16 @@ typedef struct {
     u16 stock_audio_if1;     /* R9  (0x0009) AUDIO_IF_1 */
     u16 stock_input_mixer1;  /* R31 (0x001F) INPUT_MIXER_1 */
 } ProWm8962UnlockState;
+
+/* What decides the value of a microphone register in AUDIO FILTER, LIMIT and VOICE. */
+typedef struct {
+    const u8 *copy;         /* stock's parameter copy */
+    i32 level;              /* -1 = AUTO, 0..25 */
+    u8  mode;               /* AUDIO FILTER: 2 = LIMIT, 3 = VOICE */
+    u8  external;           /* external input */
+    u8  line;               /* the external input is set to LINE */
+    u8  limiter;            /* stock's own LIMITER */
+} ProAudChipState;
 
 /* ============================================================================
  * 4. 24-bit LPCM Post-Capture DSP State & Telemetry
@@ -305,22 +296,7 @@ typedef struct {
 void pro_audio_dma_dcache_clean(uintptr_t addr, u32 len);
 void pro_audio_dma_dcache_inv(uintptr_t addr, u32 len);
 
-/* --- WM8962 RAM-Mirror Unlocks & Hardware Control (Zero Flash / Zero BKUP) --- */
-i32  pro_wm8962_unlock_init(ProWm8962UnlockState *st, const ProWm8962Ops *ops);
-
-/* Apply soft-knee -3 dBFS mastering limiter to WM8962 DRC1..5 in RAM mirror.
- * knee_db_neg_x100: e.g. 300 -> -3.00 dBFS (clamped 75..1800, 0.75 dB HW grid). */
-i32  pro_wm8962_apply_soft_knee_limiter(ProWm8962UnlockState *st,
-                                        const ProWm8962Ops *ops,
-                                        u16 knee_db_neg_x100);
-
-/* Unlock 0.75 dB fine PGA step curve in RAM mirror (Ext MIC & LINE 25-step LUTs)
- * centered around `base_code` (0..63; 31 = 0.00 dB, 0.75 dB/step). */
-i32  pro_wm8962_apply_fine_pga_curve(ProWm8962UnlockState *st,
-                                     const ProWm8962Ops *ops,
-                                     u8 base_code,
-                                     u8 apply_to_line);
-
+/* --- WM8962 Hardware Control (Zero Flash / Zero BKUP) --- */
 /* Directly write a 0.75 dB PGA gain step (-23.25..+24.00 dB -> code 0..63) to R0/R1. */
 i32  pro_wm8962_set_pga_fine_db_x100(ProWm8962UnlockState *st,
                                      const ProWm8962Ops *ops,
@@ -332,9 +308,6 @@ i32  pro_wm8962_set_monitor_mode(ProWm8962UnlockState *st,
                                  const ProWm8962Ops *ops,
                                  ProAudMonitorMode mode,
                                  u8 sidetone_atten_step);
-
-/* Restore ALL modified RAM EEPROM mirror bytes & HPMIX/R9 registers to stock. */
-i32  pro_wm8962_restore_stock(ProWm8962UnlockState *st, const ProWm8962Ops *ops);
 
 /* --- 24-bit 48 kHz LPCM Post-Capture DSP Engine (0x0129b7dc hook point) --- */
 void pro_audio_dsp_init(ProAudioDspState *st, const ProAudioDspConfig *cfg);
@@ -359,17 +332,15 @@ u8   pro_audio_lin24_to_ui_bar(u32 mag24);
 /* ============================================================================
  * 6. Live GFX100S 2.13 TSK_AUDIO / TSK_WAVE Hook Integration (0-NEON, Fail-Open)
  *    Menu ID: PRO_MENU_AUDIO_PRO_DSP = 31 (0x7F4):
- *      0 = STOCK (passthrough + restore WM8962 mirror if previously unlocked)
+ *      0 = STOCK (passthrough, the chip gets stock's values)
  *      1 = HPF 80HZ (LR4 24 dB/oct @ 80 Hz)
  *      2 = LIM -1DB (2 ms lookahead -1.0 dBTP + WM8962 HW soft-knee -3 dBFS)
  *      3 = HPF+LIM+EQ (HPF 80 Hz + -1.0 dBTP + WM8962 HW soft-knee + 0.75 dB PGA)
  * ============================================================================ */
 
 #define PRO_AUD_MENU_ID_DSP             31u
-#define PRO_AUD_HOOK_INT_GAIN_ADDR      0x01294934u /* exp 0xE92D4800 */
-#define PRO_AUD_HOOK_EXT_GAIN_ADDR      0x01294AF4u /* exp 0xE240301A */
 #define PRO_AUD_HOOK_WAVE_FIRST_ADDR    0x0129B7D0u /* exp 0xE3A0E000 (once/wakeup) */
-#define PRO_AUD_HOOK_WAVE_WRAP_ADDR     0x0129B870u /* exp 0xE1A0C004 (on ring wrap) */
+#define PRO_AUD_HOOK_RECEIVE_ADDR       0x0232C824u /* exp 0xEBBE29AF (recorder task receive) */
 
 typedef struct {
     u32 hook_addr;
@@ -380,8 +351,8 @@ typedef struct {
 /* Shared telemetry (28 B, .pro_shared_state) */
 typedef struct {
     u32 last_mode;
-    u32 hw_syncs;
-    u32 hw_restores;
+    u32 chip_writes;        /* registers written while LIMIT or VOICE was on */
+    u32 chip_refreshes;     /* choices that asked stock for an immediate rewrite */
     u32 wave_blocks;
     u32 wave_frames;
     i32 last_gr_db_x10;
@@ -390,20 +361,23 @@ typedef struct {
 
 extern volatile ProAudioLiveTelemetry g_pro_audio_live_telem;
 
-/* Apply/restore WM8962 HW codec unlock per active menu mode (TSK_AUDIO context only). */
-void gfx_pro_audio_hw_sync_hook(void);
+/* The chip value in place of stock's. Unchanged unless LIMIT or VOICE is on. */
+u16  pro_audio_chip_value(const ProAudChipState *s, u32 reg, u16 stock);
 
-/* Process one packed 24-bit LE stereo DMA block in-place (TSK_WAVE context, ~66.7 Hz). */
-void gfx_pro_audio_wave_block_hook(u8 *packed24_ptr, u32 byte_len);
+/* In place of stock's calls that write a microphone register, in its audio task. */
+i32  gfx_pro_audio_write_int(u32 reg, u16 *val);
+i32  gfx_pro_audio_write_int_last(u32 reg, u16 *val);
+i32  gfx_pro_audio_write_ext(u32 reg, u16 *val);
 
-/* Retrieve all 4 verified GFX100S 2.13 live hook descriptors. Returns count (4). */
+/* AUDIO FILTER has just been chosen in the menu. */
+void gfx_pro_audio_filter_chosen(void);
+
+/* The two hooks of the wave path. The chip writes are listed in features.py. Returns 2. */
 u32  gfx_pro_audio_get_hooks(ProAudioHookDesc *out_hooks, u32 max_hooks);
 
 /* Naked ARMv7 entry trampolines (only defined on __arm__). */
-void gfx_pro_tramp_audio_int_gain(void);
-void gfx_pro_tramp_audio_ext_gain(void);
 void gfx_pro_tramp_wave_first(void);
-void gfx_pro_tramp_wave_wrap(void);
+i32  gfx_pro_audio_recorder_receive(u32 queue, u16 *message, i32 wait);
 
 #ifdef __cplusplus
 }

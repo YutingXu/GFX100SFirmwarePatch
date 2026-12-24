@@ -10,7 +10,7 @@ Enforces strict real-silicon gates on every object and both linked ELFs:
   - ZERO 64-bit EABI division leaks (__aeabi_uldivmod / __aeabi_ldivmod)
   - Symmetric <= 512 KiB A/B slot cap + exact A==B shared/immutable symbol parity
 
-SPDX-License-Identifier: GPL-3.0-only
+SPDX-License-Identifier: GPL-2.0-only
 """
 
 from __future__ import annotations
@@ -23,6 +23,8 @@ import shutil
 import struct
 import subprocess
 from typing import Dict, Iterable, List, Sequence, Tuple
+
+from packer import space
 
 # Real-silicon locked A/B memory map (matches payload/src/pro_ab_slots.h)
 DEFAULT_PAYLOAD_SRC_DIR = Path(__file__).resolve().parent.parent / "payload" / "src"
@@ -48,6 +50,11 @@ IMMUTABLE_LIMIT = 0x0089F700
 SLOT_A_BASE = 0x00E80000
 SLOT_B_BASE = 0x00F80000
 SLOT_CAP_BYTES = 0x00080000
+ROOM_A_BASE = 0x00DA0000
+ROOM_B_BASE = 0x00DE0000
+ROOM_CAP_BYTES = 0x00040000
+ROOM_SHARED_BASE = 0x00F00000
+ROOM_SHARED_BYTES = 0x00020000
 
 _D16_31_RE = re.compile(r"\b(d1[6-9]|d2[0-9]|d3[01]|q[89]|q1[0-5])\b", re.IGNORECASE)
 _SKIP_DATA_SECS = frozenset(
@@ -190,7 +197,49 @@ def read_section_sizes(tc: Toolchain, elf_path: Path) -> Dict[str, int]:
     return out
 
 
-def _linker_script(slot_base: int) -> str:
+def read_section_addrs(tc: Toolchain, elf_path: Path) -> Dict[str, int]:
+    rows = (l.split() for l in subprocess.check_output([tc.objdump, "-h", str(elf_path)], text=True).splitlines())
+    return {r[1]: int(r[3], 16) for r in rows if len(r) >= 4 and r[1].startswith(".")}
+
+
+def _room_script(base: int, objects: Sequence[str], probes: Sequence[str] = ()) -> str:
+    """Sections for the room of one slot. The first match wins, so
+    the shared area comes first and all of it precedes .app."""
+    pick = lambda what: "\n".join(f"    *{name}({what})" for name in objects)
+    # Probes come last, so a test twin keeps every address of the build it checks.
+    tail = ("\n  .room_probe : {\n" + "".join(f"    *{n}(.text .text.* .rodata* .data* .bss* COMMON)\n" for n in probes)
+            + "    . = ALIGN(64);\n  } :room") if probes else ""
+    return f"""
+  .room_shared 0x{ROOM_SHARED_BASE:08x} (NOLOAD) : {{
+    *(.bss.pro_shared_room*)
+    . = ALIGN(64);
+  }} :roomsh
+  ASSERT(. <= 0x{ROOM_SHARED_BASE + ROOM_SHARED_BYTES:08x}, "ERROR: shared room exceeds {ROOM_SHARED_BYTES >> 10} KiB!")
+
+  .room 0x{base:08x} : {{
+{pick(".text .text.*")}
+    *(.text.pro_room*)
+    pro_room_code_end = .;
+{pick(".rodata*")}
+    *(.rodata.pro_room*)
+{pick(".data*")}
+    *(.data.pro_room*)
+    . = ALIGN(64);
+  }} :room
+  .room_bss (NOLOAD) : {{
+{pick(".bss* COMMON")}
+    *(.bss.pro_room*)
+    . = ALIGN(64);
+  }} :room{tail}
+  ASSERT(. <= 0x{base + ROOM_CAP_BYTES:08x}, "ERROR: room exceeds {ROOM_CAP_BYTES >> 10} KiB!")
+"""
+
+
+def _linker_script(slot_base: int, cap: int = SLOT_CAP_BYTES,
+                   room: tuple[int, Sequence[str], Sequence[str]] | None = None, last: str = "") -> str:
+    # An unused room leaves the script, and so every output byte, as before.
+    room_phdrs = "\n  room   PT_LOAD FLAGS(7);\n  roomsh PT_LOAD FLAGS(6);" if room else ""
+    room_secs = _room_script(*room) if room else ""
     return f"""
 PHDRS {{
   mtbl   PT_LOAD FLAGS(6);
@@ -198,7 +247,7 @@ PHDRS {{
   disp   PT_LOAD FLAGS(6);
   icond  PT_LOAD FLAGS(6);
   imm    PT_LOAD FLAGS(7);
-  app    PT_LOAD FLAGS(7);
+  app    PT_LOAD FLAGS(7);{room_phdrs}
 }}
 SECTIONS {{
   .pro_menu_tables 0x{MENU_ARENA_ADDR:08x} : {{
@@ -228,12 +277,21 @@ SECTIONS {{
   ASSERT(SIZEOF(.pro_icon_descs) == 0x0200, "ERROR: .pro_icon_descs must be 512 B!")
 
   .pro_shared_state 0x{SHARED_STATE_ADDR:08x} (NOLOAD) : {{
-    *(EXCLUDE_FILE(*unified_pro_usbc_dwc3_uvc.o *unified_pro_raw_mjpeg_rec.o *unified_pro_audio_wm8962_dsp.o) .pro_shared_state*)
+    *(EXCLUDE_FILE(*unified_pro_usbc_dwc3_uvc.o *unified_pro_raw_mjpeg_rec.o *unified_pro_audio_wm8962_dsp.o *unified_pro_usb_ssd.o *unified_pro_usb_readahead.o) .pro_shared_state*)
     ASSERT(. <= 0x0089a780, "ERROR: base .pro_shared_state collides with 0x0089A780!")
     . = 0x0089a800;
     *unified_pro_usbc_dwc3_uvc.o(.pro_shared_state*)
     *unified_pro_raw_mjpeg_rec.o(.pro_shared_state*)
     *unified_pro_audio_wm8962_dsp.o(.pro_shared_state*)
+    /* The USB trace keeps this place in every build, used or not, so a release, its test twin and
+     * the diagnostic builds share one layout. Newer variables follow it. */
+    . = ALIGN(64);
+    pro_usb_trace_place = .;
+    *(.pro_usb_trace)
+    . = pro_usb_trace_place + 256;
+    *unified_pro_usb_readahead.o(.pro_shared_state*)
+    *unified_pro_usb_ssd.o(.pro_shared_state*)
+    *(.pro_late_state)  /* the first area is full */
   }}
   ASSERT(. <= 0x0089e000, "ERROR: .pro_shared_state overlaps 0x0089E000!")
   ASSERT(. <= 0x{SHARED_STATE_LIMIT:08x}, "ERROR: .pro_shared_state exceeds 20 KiB!")
@@ -242,15 +300,16 @@ SECTIONS {{
     KEEP(*(.pro_immutable))
   }} :imm
   ASSERT(. <= 0x{IMMUTABLE_LIMIT:08x}, "ERROR: .immutable exceeds 1792 B!")
-
+{room_secs}
   .app 0x{slot_base:08x} : {{
     *(.text.trampolines)
     *(.text .text.*)
+    pro_app_code_end = .;
     *(.rodata*)
     *(.data*)
-    *(.bss* COMMON)
+    *(.bss* COMMON){last}
   }} :app
-  ASSERT(SIZEOF(.app) <= 0x{SLOT_CAP_BYTES:08x}, "ERROR: .app exceeds 512 KiB!")
+  ASSERT(SIZEOF(.app) <= 0x{cap:08x}, "ERROR: .app exceeds {cap >> 10} KiB!")
 
   /DISCARD/ : {{ *(.ARM.exidx*) *(.ARM.attributes*) *(.comment*) *(.note*) *(.pro_icon_descs) }}
 }}
@@ -261,6 +320,7 @@ SECTIONS {{
 class PayloadBuildResult:
     elf_a: Path
     elf_b: Path
+    elf_menu: Path
     syms_a: Dict[str, int]
     syms_b: Dict[str, int]
     menu_arena_size: int
@@ -279,6 +339,10 @@ class PayloadBuildResult:
     tramp_va: Dict[str, int]
     dispatch_a_hex: List[str]
     dispatch_b_hex: List[str]
+    room_a_bytes: bytes = b""
+    room_b_bytes: bytes = b""
+    room_used: int = 0
+    room_shared_used: int = 0
 
 
 def build_dual_slot_payload(
@@ -293,8 +357,12 @@ def build_dual_slot_payload(
     aapcs_sym_order: Sequence[str],
     zclob_sym_order: Sequence[str],
     src_dir: Path = DEFAULT_PAYLOAD_SRC_DIR,
+    menu_source_syms: Sequence[str] = (),
     extra_defines: Dict[str, Iterable[str]] | None = None,
     toolchain_dir: Path | None = None,
+    room_sources: Sequence[str] = (),
+    probe_sources: Sequence[str] = (),
+    last_section: str = "",
 ) -> PayloadBuildResult:
     """Compile, audit (VFPv4-D16 strict), link, and extract Dual-Slot A/B payload binaries."""
     if len(aapcs_sym_order) > 240:
@@ -304,7 +372,15 @@ def build_dual_slot_payload(
 
     tc = discover_toolchain(toolchain_dir)
     build_dir.mkdir(parents=True, exist_ok=True)
-    defines = extra_defines or {}
+    defines = dict(extra_defines or {})
+    present = {Path(name).name for name in (*os_sources, *o3_sources)}
+    room_objs = [f"unified_{Path(n).stem}.o" for n in dict.fromkeys(room_sources) if n in present]
+    probe_objs = [f"unified_{Path(n).stem}.o" for n in probe_sources if n in present]
+    if len(probe_objs) != len(probe_sources) or (probe_objs and not room_objs):
+        raise ValueError("Probe sources need the extra room and must be part of the build")
+    if room_objs:
+        for name in (*os_sources, *o3_sources):
+            defines[name] = (*defines.get(name, ()), "-DPRO_ROOM=1")
 
     objs: List[Path] = []
     for name in os_sources:
@@ -351,29 +427,46 @@ def build_dual_slot_payload(
 
     # Deduplicate -u exports while preserving order
     unique_exports = list(dict.fromkeys(exported_syms))
+    # Behind everything else, so a test twin with this section has every other byte of the plain twin.
+    last = f"\n    . = ALIGN(64);\n    KEEP(*({last_section}))" if last_section else ""
 
-    def _link(label: str, base: int) -> Path:
-        ld = build_dir / f"gfx100s_pro_slot_{label}.ld"
-        elf = build_dir / f"gfx100s_pro_slot_{label}.elf"
-        ld.write_text(_linker_script(base), encoding="utf-8")
+    def _link(name: str, base: int, extra: Sequence[str] = (), cap: int = SLOT_CAP_BYTES,
+              room: int = ROOM_A_BASE) -> Path:
+        ld = build_dir / f"gfx100s_pro_{name}.ld"
+        elf = build_dir / f"gfx100s_pro_{name}.elf"
+        ld.write_text(_linker_script(base, cap, (room, room_objs, probe_objs) if room_objs else None, last), encoding="utf-8")
         lld_args = [tc.lld]
         if Path(tc.lld).name.startswith("rust-lld"):
             lld_args += ["-flavor", "gnu"]
         lld_args += ["-T", str(ld), "-e", "gfx_pro_mod_init", "--gc-sections"]
-        for s in unique_exports:
+        for s in (*unique_exports, *extra):
             lld_args += ["-u", s]
         lld_args += [str(o) for o in objs] + ["-o", str(elf)]
-        subprocess.run(lld_args, check=True)
+        run = subprocess.run(lld_args, capture_output=True, text=True)
+        if run.returncode:
+            raise ValueError(space.explain(run.stderr))
+        if run.stderr:
+            print(run.stderr, end="")
         return elf
 
-    elf_a = _link("a", SLOT_A_BASE)
-    elf_b = _link("b", SLOT_B_BASE)
+    elf_a = _link("slot_a", SLOT_A_BASE)
+    elf_b = _link("slot_b", SLOT_B_BASE, room=ROOM_B_BASE)
+    # Host-only input for the menu builder. It is never packed or loaded.
+    elf_menu = _link("menu_source", SLOT_A_BASE, menu_source_syms, 2 * SLOT_CAP_BYTES)
     audited_a = audit_elf_vfpv4_d16(tc, elf_a)
     audited_b = audit_elf_vfpv4_d16(tc, elf_b)
 
     syms_a = read_elf_syms(elf_a)
     syms_b = read_elf_syms(elf_b)
     secs_a = read_section_sizes(tc, elf_a)
+    # The builder writes arena and shared-state addresses, so every symbol
+    # below the slots must sit at the same address in all three links.
+    fixed = [{n: v for n, v in s.items() if MENU_ARENA_ADDR <= v < IMMUTABLE_LIMIT}
+             for s in (syms_a, syms_b, read_elf_syms(elf_menu))]
+    if fixed[0] != fixed[1] or fixed[0] != fixed[2]:
+        raise AssertionError("Fixed-address symbols differ between slots and menu source")
+    if set(menu_source_syms) & set(syms_a):
+        raise AssertionError("Menu source linked into a slot")
 
     for sym in tuple(immutable_syms) + tuple(shared_state_syms):
         if syms_a[sym] != syms_b[sym]:
@@ -395,8 +488,45 @@ def build_dual_slot_payload(
     slot_a_bytes = _extract(elf_a, ".app", build_dir / "gfx100s_pro_slot_a.bin")
     slot_b_bytes = _extract(elf_b, ".app", build_dir / "gfx100s_pro_slot_b.bin")
 
+    room_a_bytes = room_b_bytes = b""
+    room_used = room_shared_used = 0
+    if room_objs:
+        secs_b = read_section_sizes(tc, elf_b)
+        room_a_bytes = _extract(elf_a, ".room", build_dir / "gfx100s_pro_room_a.bin")
+        room_b_bytes = _extract(elf_b, ".room", build_dir / "gfx100s_pro_room_b.bin")
+        if probe_objs:
+            for elf, slot, base in ((elf_a, "a", ROOM_A_BASE), (elf_b, "b", ROOM_B_BASE)):
+                out = build_dir / f"gfx100s_pro_room_{slot}.bin"
+                code, probe = out.read_bytes(), _extract(elf, ".room_probe", build_dir / f"probe_{slot}.bin")
+                at = read_section_addrs(tc, elf)[".room_probe"] - base
+                if at < len(code):
+                    raise AssertionError("Probe code overlaps the room")
+                out.write_bytes(code + bytes(at - len(code)) + probe)
+            room_a_bytes = (build_dir / "gfx100s_pro_room_a.bin").read_bytes()
+            room_b_bytes = (build_dir / "gfx100s_pro_room_b.bin").read_bytes()
+        room_shared_used = secs_a.get(".room_shared", 0)
+        room_used = max(len(d) + (0 if probe_objs else s.get(".room_bss", 0))
+                        for d, s in ((room_a_bytes, secs_a), (room_b_bytes, secs_b)))
+        if not room_a_bytes or not room_b_bytes or room_used > ROOM_CAP_BYTES:
+            raise AssertionError("Room is empty or exceeds its cap")
+        if room_shared_used > ROOM_SHARED_BYTES or room_shared_used != secs_b.get(".room_shared", 0):
+            raise AssertionError("Shared room differs between slots or exceeds its cap")
+        shared_a, shared_b = ({n: v for n, v in s.items()
+                               if ROOM_SHARED_BASE <= v < ROOM_SHARED_BASE + ROOM_SHARED_BYTES}
+                              for s in (syms_a, syms_b))
+        if shared_a != shared_b:
+            raise AssertionError("Shared room symbols differ between slots")
+
     if len(tramp_bytes) != 0x1000 or len(disp_raw) != 0x0C00 or len(icon_descs_bytes) != 0x0200:
         raise AssertionError("Fixed A/B trampoline/dispatch/icon section size mismatch")
+    # The descriptor section is shared across slots. It must contain no slot-local pointers.
+    if icon_descs_bytes != _extract(elf_b, ".pro_icon_descs", build_dir / "slot_b_icons.bin"):
+        raise AssertionError("A/B icon descriptor mismatch")
+    from features import UI_ICON_LAST
+    ids = [*range(0xCD9, 0xCF7), *range(0xF85, UI_ICON_LAST + 1)]
+    expected = b"".join(struct.pack("<II", 0x4F434950, 0xFF000000 | i) for i in ids)
+    if icon_descs_bytes[:len(expected)] != expected:
+        raise AssertionError("Icon IDs must match the resource table and UI lookup bounds")
     if not (0 < len(imm_bytes) <= (IMMUTABLE_LIMIT - IMMUTABLE_ADDR)):
         raise AssertionError(f"Invalid .immutable size: {len(imm_bytes)}")
     if not (0 < len(slot_a_bytes) <= SLOT_CAP_BYTES and 0 < len(slot_b_bytes) <= SLOT_CAP_BYTES):
@@ -409,10 +539,10 @@ def build_dual_slot_payload(
     dispatch_a_hex: List[str] = []
     dispatch_b_hex: List[str] = []
     for i in range(256):
-        if i < len(aapcs_sym_order):
+        if i < len(aapcs_sym_order) and aapcs_sym_order[i]:
             sym = aapcs_sym_order[i]
             va_a, va_b = syms_a[sym], syms_b[sym]
-        elif 240 <= i < 240 + len(zclob_sym_order):
+        elif 240 <= i < 240 + len(zclob_sym_order) and zclob_sym_order[i - 240]:
             sym = zclob_sym_order[i - 240]
             va_a, va_b = syms_a[sym], syms_b[sym]
         else:
@@ -435,6 +565,7 @@ def build_dual_slot_payload(
     return PayloadBuildResult(
         elf_a=elf_a,
         elf_b=elf_b,
+        elf_menu=elf_menu,
         syms_a=syms_a,
         syms_b=syms_b,
         menu_arena_size=secs_a.get(".pro_menu_tables", 0),
@@ -453,4 +584,8 @@ def build_dual_slot_payload(
         tramp_va=tramp_va,
         dispatch_a_hex=dispatch_a_hex,
         dispatch_b_hex=dispatch_b_hex,
+        room_a_bytes=room_a_bytes,
+        room_b_bytes=room_b_bytes,
+        room_used=room_used,
+        room_shared_used=room_shared_used,
     )

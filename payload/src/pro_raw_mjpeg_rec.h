@@ -2,7 +2,7 @@
  * GFX100S 2.13 — HW 4:2:2 MJPEG (0xFFFA0000) & Internal 12-bit 12b RAW DNG /
  * 10-bit Lossless RAW Video Recording Bridge (`pro_raw_mjpeg_rec.h`)
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Verified GFX100S v2.13 TSK_RECMVBK / HW jpeg-codec / SD writer addresses:
  *   - 0x0233C85C : TSK_RECMVBK_THUMB_JPEG -> bl 0x021E1AF0 (sole caller of HW jpeg-codec!)

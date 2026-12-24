@@ -1,7 +1,7 @@
 /*
  * GFX100S (Firmware 2.13) Top Sub-LCD (`TSK_DOTLCD`, 304x230 1-bit) Pro HUD Engine
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Strictly freestanding ARMv7 Cortex-A7 (`-Os -mfpu=vfpv3-d16 -Wall -Wextra -Werror`):
  *   - 100% pure integer math (ZERO VFP/NEON, ZERO D16..D31 / Q8..Q15)
@@ -133,7 +133,7 @@ typedef struct GfxProTopLcdConfig {
     uint8_t force_view;            /* 0=auto-detect, else GfxProTopLcdMode override */
     uint8_t qr_custom_valid;       /* 1=render custom 21x21 QR bits from qr_bits[] */
     uint8_t pad[2];
-    char    owner_line1[28];       /* Power-off card line 1 (e.g. "OWNER: YUTING STUDIO") */
+    char    owner_line1[28];       /* Power-off card line 1 (e.g. "OWNER: NAME") */
     char    owner_line2[28];       /* Power-off card line 2 (e.g. "TEL: +1-555-0199") */
     char    owner_line3[28];       /* Power-off card line 3 (e.g. "MAIL: STUDIO@GFX100S.PRO") */
     uint8_t qr_bits[56];           /* Optional 21x21 = 441-bit packed QR matrix */

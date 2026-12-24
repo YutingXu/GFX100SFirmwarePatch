@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S 2.13 Pro Section 2C + 2D Accelerators — Drop-In ABI Replacements
  *
@@ -10,9 +11,8 @@
  *         ev_log2 (eliminates 112 FP64 insns, 5 stack f64 spills, 2 vdiv.f64,
  *         5x bit-loop 0x0238f9e8 calls, and 0x024731c8 call).
  *     - 0x02476398 -> gfx_cdaf_117zone_slope_peak_neon
- *         Eliminates 3x memset, 6x 64-bit SW __aeabi_ldivmod (0x014108b4)
- *         slope divides, 3x udiv-by-100, and N x double log(double) (0x0238fbd8)
- *         via 4-wide NEON fast ln(u32) + shifted-x NEON moment accumulation.
+ *         Without stock's 3 memsets and 64-bit software divides. The peak position uses stock's logarithm and
+ *         arithmetic, so it is stock's number.
  *     - 0x02477194 -> gfx_cdaf_117zone_init_bufs_neon
  *         Hoisted pointer-increment sentinel loops + NEON 64B/iter memset/memcpy
  *         + inlined NEON 117-zone struct & 0x7FFFFFFF fills.
@@ -73,9 +73,8 @@ void gfx_cdaf_117zone_slope_peak_neon(
     u8 *out_res
 );
 
-/* Standalone Gaussian log-parabolic peak fit kernel (used by 0x02476398):
- * Fits y = ln(val[i]) vs x = pos[i] over n points (n <= 8) via NEON fast ln +
- * shifted-dx normal equations, returns peak vertex clamped to [min,max] neighbors. */
+/* Gaussian peak fit used by 0x02476398: ln(val[i]) against pos[i] over n points, the vertex when it lies between
+ * the neighbours, else the peak sample. */
 i16 gfx_cdaf_gauss_peak_fit_neon(
     const i32 *pos_arr,
     const u32 *val_arr,

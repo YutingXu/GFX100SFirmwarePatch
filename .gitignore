@@ -1,5 +1,4 @@
-# Firmware inputs, generated images, and local scratch are excluded.
-# Only reviewed open-source loader assets under packer/assets/ are tracked.
+# Firmware, finished card files, media and local scratch never belong in this repository.
 build/
 sd_cards/
 out/
@@ -25,6 +24,8 @@ local_data/
 *.hif
 *.DNG
 *.dng
+*.GSC
+*.gsc
 *.cube
 *.flog
 *.dmp
@@ -39,5 +40,5 @@ venv/
 credentials.json
 secrets.json
 
-# Tracked open-source loader binaries (GPL-3.0 / MIT clean-room assets)
-!/packer/assets/*.bin
+# Loader files that patch.py downloads from fujimod
+/packer/assets/

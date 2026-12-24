@@ -1,5 +1,6 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * GFX100S Pro Firmware Suite (v0.1) — WM8962 Hardware Codec RAM-Mirror Unlocks
+ * GFX100S Pro Firmware Suite (v0.1) — WM8962 Microphone Limiter & Gain Values
  * & D0..D15-Safe NEON 24-bit 48 kHz LPCM Post-Capture DSP Engine.
  *
  * Strictly freestanding ARMv7 Cortex-A7 (`-Os -mfpu=vfpv3-d16 -mfloat-abi=softfp`):
@@ -35,12 +36,6 @@ static void aud_zero_bytes(void *dst, u32 n) {
     p = (u8 *)w;
     while (n--) {
         *p++ = 0u;
-    }
-}
-
-static void aud_copy_bytes(u8 *dst, const u8 *src, u32 n) {
-    while (n--) {
-        *dst++ = *src++;
     }
 }
 
@@ -237,31 +232,50 @@ static u32 aud_ratio_q30_u32(u32 num, u32 den) {
 }
 
 /* ============================================================================
- * 3. WM8962 RAM-Mirror Live Unlocks (Zero Flash / Zero BKUP!)
+ * 3. WM8962 Microphone Limiter & Gain Values (stock's parameter copy is only read)
  * ============================================================================ */
 
-static u8 *aud_resolve_eeprom(const ProWm8962Ops *ops, u32 *out_size) {
-    if (ops != NULL && ops->eeprom_mirror != NULL) {
-        if (ops->eeprom_size < PRO_AUD_EEP_MIN_SIZE) {
-            return NULL;
-        }
-        *out_size = ops->eeprom_size;
-        return ops->eeprom_mirror;
+/* AUDIO FILTER, LIMIT and VOICE. Stock builds each chip value from its parameter copy and hands it to the chip.
+ * On that way it is replaced here. The copy itself is never written, because stock's service functions save
+ * all of it to flash.
+ *   DRC1 0x008D  peak detector, anti-clip, limiter on, no quick release
+ *   DRC2 0x0AA4  attack 2.9 ms, decay 372 ms, gain -18..+12 dB
+ *   DRC3 0x0010  4:1 above the knee, 1:1 below. With stock's own LIMITER off only its noise gate byte is cleared
+ *   DRC4 0x0084  knee at -3.00 dBFS in and out (code 4, 0.75 dB each), so unity gain below it at every level
+ *   DRC5 0x0000  no second knee
+ * With the level on AUTO (-1) stock's own DRC3 and DRC4 stay.
+ * VOICE also has 0.75 dB steps around 0 dB for a microphone at the external input. The line input keeps stock's. */
+enum { AUD_KNEE = 4 };
+
+static u16 aud_voice_gain(const u8 *copy, u32 step) {
+    const u8 *stock = copy + PRO_AUD_EEP_EXT_MIC_PGA_BASE;
+    i32 up = stock[PRO_AUD_GAIN_STEPS - 1u] >= stock[0] ? 1 : -1;
+    i32 code = (i32)WM8962_PGA_CODE_0DB + up * ((i32)step - 12);
+    return (u16)(code < 0 ? 0 : code > (i32)WM8962_PGA_CODE_MAX ? (i32)WM8962_PGA_CODE_MAX : code);
+}
+
+u16 pro_audio_chip_value(const ProAudChipState *s, u32 reg, u16 stock) {
+    if (s->mode != 2u && s->mode != 3u) return stock;
+    switch (reg) {
+    case WM8962_REG_DRC_1: return 0x008Du;
+    case WM8962_REG_DRC_2: return 0x0AA4u;
+    case WM8962_REG_DRC_3: return s->level == -1 ? stock : s->limiter ? 0x0010u : (u16)(stock & 0xFFu);
+    case WM8962_REG_DRC_4:
+        if (s->level == -1) return stock;
+        /* At level 0 stock looks one entry before the internal microphone's knee table. The byte there is the
+         * last step of the external gain curve. Kept as it is. */
+        if (!s->external && s->level == 0)
+            return (u16)((u32)(s->mode == 3u ? aud_voice_gain(s->copy, PRO_AUD_GAIN_STEPS - 1u)
+                : s->copy[PRO_AUD_EEP_EXT_MIC_PGA_BASE + PRO_AUD_GAIN_STEPS - 1u]) << 5 | AUD_KNEE);
+        return (u16)(AUD_KNEE << 5 | AUD_KNEE);
+    case WM8962_REG_DRC_5: return 0u;
+    case WM8962_REG_LEFT_INPUT_VOL:
+    case WM8962_REG_RIGHT_INPUT_VOL:
+        if (s->mode != 3u || !s->external || s->line) return stock;
+        return (u16)(aud_voice_gain(s->copy, s->level == -1 ? 20u : s->level ? (u32)s->level - 1u : 0u) |
+                     (reg == WM8962_REG_RIGHT_INPUT_VOL ? WM8962_IN_VU_BIT : 0u));
+    default: return stock;
     }
-#if defined(__arm__)
-    volatile u32 *ptr_slot = (volatile u32 *)(uintptr_t)PRO_AUD_FW_EEPROM_PTR_ADDR;
-    u32 base_addr = *ptr_slot;
-    if (base_addr < PRO_AUD_MIN_VALID_SDRAM_PTR ||
-        base_addr >= 0x80000000u ||
-        (base_addr + PRO_AUD_EEP_MIN_SIZE) < base_addr) {
-        return NULL;
-    }
-    *out_size = PRO_AUD_EEP_MIN_SIZE;
-    return (u8 *)(uintptr_t)base_addr;
-#else
-    (void)out_size;
-    return NULL;
-#endif
 }
 
 static ProWm8962RwFn aud_resolve_codec_rw(const ProWm8962Ops *ops) {
@@ -272,39 +286,6 @@ static ProWm8962RwFn aud_resolve_codec_rw(const ProWm8962Ops *ops) {
     return (ProWm8962RwFn)(uintptr_t)PRO_AUD_FW_CODEC_RW_ADDR;
 #else
     return NULL;
-#endif
-}
-
-/* Safely reload WM8962 DRC/PGA/wind/lowcut settings after RAM EEPROM mirror update.
- * NEVER calls 0x01295BBC directly because 0x01295BBC requires r0 = void (**cb_slot)(void)
- * (calling it as void(void) dereferences garbage r0 -> Data Abort / arbitrary blx r3!). */
-static void aud_trigger_live_sync(const ProWm8962Ops *ops) {
-    if (ops != NULL && ops->live_sync != NULL) {
-        ops->live_sync();
-        return;
-    }
-#if defined(__arm__)
-    volatile u32 *eep_ptr = (volatile u32 *)(uintptr_t)PRO_AUD_FW_EEPROM_PTR_ADDR;
-    u32 eep_base = *eep_ptr;
-    if (eep_base < PRO_AUD_MIN_VALID_SDRAM_PTR || eep_base >= 0x80000000u) {
-        return;
-    }
-    volatile u8  *ctx = (volatile u8 *)(uintptr_t)PRO_AUD_FW_TSK_AUDIO_CTX_ADDR;
-    u8 ext_mode = *(volatile u8 *)(ctx + 0xF63u);
-    if (ext_mode == 0u) {
-        i32 lvl = *(volatile i32 *)(ctx + 0xF54u);
-        /* 0x01294934 indexes 0x016D8340[lvl - 1] when lvl != -1; reject 0 to avoid OOB read at 0x016D833C! */
-        if (lvl == -1 || (lvl >= 1 && lvl <= 25)) {
-            ((void (*)(i32))(uintptr_t)PRO_AUD_FW_APPLY_INT_GAIN_ADDR)(lvl);
-            ((void (*)(void))(uintptr_t)PRO_AUD_FW_APPLY_INT_WIND_ADDR)();
-        }
-    } else if (ext_mode == 1u) {
-        i32 lvl = *(volatile i32 *)(ctx + 0xF58u);
-        if (lvl == -1 || (lvl >= 1 && lvl <= 25)) {
-            ((void (*)(i32))(uintptr_t)PRO_AUD_FW_APPLY_EXT_GAIN_ADDR)(lvl);
-            ((void (*)(void))(uintptr_t)PRO_AUD_FW_APPLY_EXT_WIND_ADDR)();
-        }
-    }
 #endif
 }
 
@@ -326,184 +307,6 @@ static i32 aud_codec_read(ProWm8962RwFn rw, u16 reg, u16 *out_val) {
     i32 rc = rw((u16)(reg | WM8962_READ_FLAG), &tmp);
     *out_val = tmp;
     return rc;
-}
-
-i32 pro_wm8962_unlock_init(ProWm8962UnlockState *st, const ProWm8962Ops *ops) {
-    if (st == NULL) {
-        return -1;
-    }
-    /* Warm-boot guard: if already initialized with valid snapshot, do NOT
-     * overwrite saved stock EEPROM bytes with patched values! */
-    if (st->magic == PRO_AUD_SNAP_MAGIC && st->snapshot_taken != 0u) {
-        return 0;
-    }
-    u32 eep_size = 0u;
-    u8 *eep = aud_resolve_eeprom(ops, &eep_size);
-    if (eep == NULL || eep_size < PRO_AUD_EEP_MIN_SIZE) {
-        return -2;
-    }
-    aud_zero_bytes(st, (u32)sizeof(*st));
-    st->magic = PRO_AUD_SNAP_MAGIC;
-
-    aud_copy_bytes(st->stock_ext_mic_pga,   eep + PRO_AUD_EEP_EXT_MIC_PGA_BASE,   PRO_AUD_GAIN_STEPS);
-    aud_copy_bytes(st->stock_ext_line_pga,  eep + PRO_AUD_EEP_EXT_LINE_PGA_BASE,  PRO_AUD_GAIN_STEPS);
-    aud_copy_bytes(st->stock_int_drc4,      eep + PRO_AUD_EEP_INT_DRC4_BASE,      PRO_AUD_GAIN_STEPS);
-    aud_copy_bytes(st->stock_ext_mic_drc4,  eep + PRO_AUD_EEP_EXT_MIC_DRC4_BASE,  PRO_AUD_GAIN_STEPS);
-    aud_copy_bytes(st->stock_ext_line_drc4, eep + PRO_AUD_EEP_EXT_LINE_DRC4_BASE, PRO_AUD_GAIN_STEPS);
-    aud_copy_bytes(st->stock_int_drc,       eep + PRO_AUD_EEP_INT_DRC_BASE,       15u);
-    aud_copy_bytes(st->stock_ext_mic_drc,   eep + PRO_AUD_EEP_EXT_MIC_DRC_BASE,   10u);
-    aud_copy_bytes(st->stock_ext_line_drc,  eep + PRO_AUD_EEP_EXT_LINE_DRC_BASE,  10u);
-    st->snapshot_taken = 1u;
-    st->active_pga_code = WM8962_PGA_CODE_0DB;
-    return 0;
-}
-
-/* Soft-knee -3 dBFS mastering limiter in WM8962 DRC1..5 RAM EEPROM mirror.
- * Verified WM8962 silicon bitfields + stock 0x01292B24..0x01292C7C byte packing:
- *   DRC1 (0x0114) = (hi << 8) | lo : [8]=NG_ENA=0, [7]=SIG_DET_MODE=1 (peak),
- *                                    [4]=DRC_QR=0 (no harsh QR pump!), [3]=ANTICLIP=1,
- *                                    [2]=DRC_ENA=1, [0]=ADC_ENA=1 -> 0x008Du (hi=0x00, lo=0x8D)
- *   DRC2 (0x0115) = (hi << 5) | lo : [12:9]=DRC_ATK=5 (2.9 ms), [8:5]=DRC_DCY=5 (372 ms) ->
- *                                    hi = (5 << 4) | 5 = 0x55u; [4:2]=MIN_GAIN=1 (-18 dB),
- *                                    [1:0]=MAX_GAIN=0 (+12 dB) -> lo = 0x04u -> 0x0AA4u!
- *   DRC3 (0x0116) = (hi << 8) | lo : soft-knee upper compression 4:1 (HI_COMP=2, bits [5:3])
- *                                    + 1:1 linear below knee (LO_COMP=0, bits [2:0]) -> 0x0010u
- *   DRC4 (0x0117) = (knee_ip << 5) | knee_op : BOTH 25-entry KNEE_IP LUTs AND KNEE_OP set
- *                                    to `knee_code` (0.75 dB/step; -3.00 dBFS = code 4) ->
- *                                    exact 0.00 dB unity passband gain below knee!
- *   DRC5 (0x0118) = (knee2_ip << 5) | knee2_op : secondary knee disabled / soft floor */
-i32 pro_wm8962_apply_soft_knee_limiter(ProWm8962UnlockState *st,
-                                       const ProWm8962Ops *ops,
-                                       u16 knee_db_neg_x100) {
-    if (st == NULL) {
-        return -1;
-    }
-    if (st->magic != PRO_AUD_SNAP_MAGIC || st->snapshot_taken == 0u) {
-        i32 irc = pro_wm8962_unlock_init(st, ops);
-        if (irc != 0) {
-            return irc;
-        }
-    }
-    u32 eep_size = 0u;
-    u8 *eep = aud_resolve_eeprom(ops, &eep_size);
-    if (eep == NULL || eep_size < PRO_AUD_EEP_MIN_SIZE) {
-        return -2;
-    }
-
-    if (knee_db_neg_x100 < 75u) {
-        knee_db_neg_x100 = 75u;
-    }
-    if (knee_db_neg_x100 > 1800u) {
-        knee_db_neg_x100 = 1800u;
-    }
-    /* WM8962 DRC4 KNEE_IP/KNEE_OP = 0.75 dB/step -> code = round(knee_db_x100 / 75) */
-    u8 knee_code = (u8)((knee_db_neg_x100 + 37u) / 75u);
-    if (knee_code > 31u) {
-        knee_code = 31u;
-    }
-
-    /* DRC1 (0x0114) = 0x008Du: NG_ENA=0, SIG_DET_MODE=1, DRC_QR=0, ANTICLIP=1, DRC_ENA=1, ADC_ENA=1 */
-    const u8 drc1_lo = 0x8Du;
-    const u8 drc1_hi = 0x00u;
-    /* DRC2 (0x0115) = (0x55 << 5) | 0x04 = 0x0AA4u: ATK=5 (2.9 ms), DCY=5 (372 ms), MIN=-18 dB, MAX=+12 dB */
-    const u8 drc2_lo = 0x04u;
-    const u8 drc2_hi = 0x55u;
-    /* DRC3 (0x0116) = 0x0010u: HI_COMP=2 (4:1 soft mastering knee), LO_COMP=0 (1:1 transparent) */
-    const u8 drc3_lo_lim = 0x10u;
-    const u8 drc3_hi     = 0x00u;
-    /* DRC5 (0x0118) = 0x0000u: secondary knee2 disabled */
-    const u8 drc5_lo = 0x00u;
-    const u8 drc5_hi = 0x00u;
-
-    /* 1. Internal Mic DRC block (0x14521..0x1452A) + matched 25-entry KNEE_IP LUT (0x14508..0x14520) */
-    eep[0x14521u] = knee_code;   /* DRC4 KNEE_OP */
-    eep[0x14522u] = drc1_lo;     /* DRC1 lo */
-    eep[0x14523u] = drc1_hi;     /* DRC1 hi */
-    eep[0x14524u] = drc2_lo;     /* DRC2 lo */
-    eep[0x14525u] = drc2_hi;     /* DRC2 hi */
-    eep[0x14527u] = drc3_lo_lim; /* DRC3 lo (Limiter ON) */
-    eep[0x14528u] = drc3_hi;     /* DRC3 hi */
-    eep[0x14529u] = drc5_lo;     /* DRC5 lo */
-    eep[0x1452Au] = drc5_hi;     /* DRC5 hi */
-
-    /* 2. External MIC DRC block (0x14576..0x1457F) + matched 25-entry KNEE_IP LUT (0x1455D..0x14575) */
-    eep[0x14576u] = knee_code;
-    eep[0x14577u] = drc1_lo;
-    eep[0x14578u] = drc1_hi;
-    eep[0x14579u] = drc2_lo;
-    eep[0x1457Au] = drc2_hi;
-    eep[0x1457Cu] = drc3_lo_lim;
-    eep[0x1457Du] = drc3_hi;
-    eep[0x1457Eu] = drc5_lo;
-    eep[0x1457Fu] = drc5_hi;
-
-    /* 3. External LINE DRC block (0x14484..0x1448D) + matched 25-entry KNEE_IP LUT (0x1446B..0x14483) */
-    eep[0x14484u] = knee_code;
-    eep[0x14485u] = drc1_lo;
-    eep[0x14486u] = drc1_hi;
-    eep[0x14487u] = drc2_lo;
-    eep[0x14488u] = drc2_hi;
-    eep[0x1448Au] = drc3_lo_lim;
-    eep[0x1448Bu] = drc3_hi;
-    eep[0x1448Cu] = drc5_lo;
-    eep[0x1448Du] = drc5_hi;
-
-    /* Match KNEE_IP == KNEE_OP across all 25 gain steps so 0.00 dB unity gain holds below knee! */
-    for (u32 i = 0u; i < PRO_AUD_GAIN_STEPS; ++i) {
-        eep[PRO_AUD_EEP_INT_DRC4_BASE      + i] = knee_code;
-        eep[PRO_AUD_EEP_EXT_MIC_DRC4_BASE  + i] = knee_code;
-        eep[PRO_AUD_EEP_EXT_LINE_DRC4_BASE + i] = knee_code;
-    }
-
-    st->soft_knee_active = 1u;
-
-    aud_trigger_live_sync(ops);
-    return 0;
-}
-
-/* Unlock 0.75 dB fine PGA step curve in RAM mirror (25 contiguous 0.75 dB steps
- * instead of stock 1.50 dB coarse steps, giving +/-9.0 dB fine trim around `base_code`).
- * Auto-adapts monotonicity from saved stock table (`stock[24] >= stock[0]` -> ascending,
- * matching stock 0x01293B88..0x01293BF0 indexing). */
-i32 pro_wm8962_apply_fine_pga_curve(ProWm8962UnlockState *st,
-                                    const ProWm8962Ops *ops,
-                                    u8 base_code,
-                                    u8 apply_to_line) {
-    if (st == NULL) {
-        return -1;
-    }
-    if (st->magic != PRO_AUD_SNAP_MAGIC || st->snapshot_taken == 0u) {
-        i32 irc = pro_wm8962_unlock_init(st, ops);
-        if (irc != 0) {
-            return irc;
-        }
-    }
-    u32 eep_size = 0u;
-    u8 *eep = aud_resolve_eeprom(ops, &eep_size);
-    if (eep == NULL || eep_size < PRO_AUD_EEP_MIN_SIZE) {
-        return -2;
-    }
-    if (base_code > WM8962_PGA_CODE_MAX) {
-        base_code = WM8962_PGA_CODE_MAX;
-    }
-    const u8 *stock_tbl = (apply_to_line != 0u) ? st->stock_ext_line_pga
-                                                : st->stock_ext_mic_pga;
-    u32 tbl_base = (apply_to_line != 0u) ? PRO_AUD_EEP_EXT_LINE_PGA_BASE
-                                         : PRO_AUD_EEP_EXT_MIC_PGA_BASE;
-    /* Infer stock gain monotonicity: ascending if stock[24] >= stock[0] (verified 0x01293B88) */
-    i32 dir = (stock_tbl[PRO_AUD_GAIN_STEPS - 1u] >= stock_tbl[0]) ? 1 : -1;
-    for (u32 i = 0u; i < PRO_AUD_GAIN_STEPS; ++i) {
-        i32 code = (i32)base_code + dir * ((i32)i - 12);
-        if (code < 0) {
-            code = 0;
-        }
-        if (code > (i32)WM8962_PGA_CODE_MAX) {
-            code = (i32)WM8962_PGA_CODE_MAX;
-        }
-        eep[tbl_base + i] = (u8)code;
-    }
-    st->fine_pga_active = 1u;
-    return 0;
 }
 
 /* Direct 0.75 dB PGA write to WM8962 R0/R1 with IN_VU strobe (0x100), matching 0x01293bb8..d8. */
@@ -650,35 +453,6 @@ restore_r5_err:
     /* Never leave DAC permanently muted if a mid-sequence SPI write fails! */
     (void)aud_codec_write(rw, WM8962_REG_ADC_DAC_CTRL_1, orig_r5);
     return rc;
-}
-
-i32 pro_wm8962_restore_stock(ProWm8962UnlockState *st, const ProWm8962Ops *ops) {
-    if (st == NULL || st->magic != PRO_AUD_SNAP_MAGIC || st->snapshot_taken == 0u) {
-        return -1;
-    }
-    u32 eep_size = 0u;
-    u8 *eep = aud_resolve_eeprom(ops, &eep_size);
-    if (eep == NULL || eep_size < PRO_AUD_EEP_MIN_SIZE) {
-        return -2;
-    }
-
-    aud_copy_bytes(eep + PRO_AUD_EEP_EXT_MIC_PGA_BASE,   st->stock_ext_mic_pga,   PRO_AUD_GAIN_STEPS);
-    aud_copy_bytes(eep + PRO_AUD_EEP_EXT_LINE_PGA_BASE,  st->stock_ext_line_pga,  PRO_AUD_GAIN_STEPS);
-    aud_copy_bytes(eep + PRO_AUD_EEP_INT_DRC4_BASE,      st->stock_int_drc4,      PRO_AUD_GAIN_STEPS);
-    aud_copy_bytes(eep + PRO_AUD_EEP_EXT_MIC_DRC4_BASE,  st->stock_ext_mic_drc4,  PRO_AUD_GAIN_STEPS);
-    aud_copy_bytes(eep + PRO_AUD_EEP_EXT_LINE_DRC4_BASE, st->stock_ext_line_drc4, PRO_AUD_GAIN_STEPS);
-    aud_copy_bytes(eep + PRO_AUD_EEP_INT_DRC_BASE,       st->stock_int_drc,       15u);
-    aud_copy_bytes(eep + PRO_AUD_EEP_EXT_MIC_DRC_BASE,   st->stock_ext_mic_drc,   10u);
-    aud_copy_bytes(eep + PRO_AUD_EEP_EXT_LINE_DRC_BASE,  st->stock_ext_line_drc,  10u);
-
-    st->soft_knee_active = 0u;
-    st->fine_pga_active  = 0u;
-
-    if (st->analog_sidetone_active != 0u) {
-        (void)pro_wm8962_set_monitor_mode(st, ops, PRO_AUD_MON_STOCK_DIGITAL_LB, 0u);
-    }
-    aud_trigger_live_sync(ops);
-    return 0;
 }
 
 /* ============================================================================
@@ -1585,24 +1359,16 @@ i32 pro_audio_dsp_process_packed24(ProAudioDspState *st,
 
 PRO_SHARED_STATE volatile ProAudioLiveTelemetry g_pro_audio_live_telem;
 
-static ProWm8962UnlockState g_aud_unlock_st;
 static ProAudioDspState     g_aud_dsp_st;
-static volatile u32         g_aud_hw_busy = 0u;
 static volatile u32         g_aud_wave_busy = 0u;
 static volatile u32         g_aud_dsp_mode_applied = 0u;
-static volatile u32         g_aud_hw_unlocked = 0u;
 
 extern u32 gfx_pro_native_menus_get_val(u32 menu_id) __attribute__((weak));
 extern u32 gfx_pro_tc_wave_ltc_apply(u8 *lpcm_s24le_stereo, u32 n_stereo_frames) __attribute__((weak));
-/* Weak byte view of ProTcLiveCtrl (offset 0 = enabled, offset 2 = ltc_out_en) */
-extern const volatile u8 g_pro_tc_live_ctrl[] __attribute__((weak));
+extern u32 gfx_pro_tc_ltc_requested(void) __attribute__((weak));
 
 static inline u32 aud_tc_ltc_is_active(void) {
-    if (gfx_pro_tc_wave_ltc_apply == (u32 (*)(u8 *, u32))0 ||
-        g_pro_tc_live_ctrl == (const volatile u8 *)0) {
-        return 0u;
-    }
-    return (g_pro_tc_live_ctrl[0] != 0u && g_pro_tc_live_ctrl[2] != 0u) ? 1u : 0u;
+    return gfx_pro_tc_wave_ltc_apply && gfx_pro_tc_ltc_requested && gfx_pro_tc_ltc_requested();
 }
 
 static inline u32 aud_live_get_mode(void) {
@@ -1622,37 +1388,6 @@ static inline void aud_mode_to_dsp_cfg(u32 mode, ProAudioDspConfig *out) {
     out->pad0               = 0u;
 }
 
-static void aud_live_fill_hw_ops(ProWm8962Ops *ops) {
-    ops->eeprom_mirror = NULL;
-    ops->eeprom_size   = 0u;
-    ops->codec_rw      = NULL;
-    ops->live_sync     = NULL;
-    ops->meter_cb      = NULL;
-#if defined(__arm__)
-    volatile u32 *ee_slot = (volatile u32 *)(uintptr_t)PRO_AUD_FW_EEPROM_PTR_ADDR;
-    u32 ee_raw = *ee_slot;
-    if (ee_raw >= PRO_AUD_MIN_VALID_SDRAM_PTR && ee_raw <= 0x3FF00000u && (ee_raw & 3u) == 0u) {
-        ops->eeprom_mirror = (u8 *)(uintptr_t)ee_raw;
-        ops->eeprom_size   = PRO_AUD_EEP_MIN_SIZE;
-    }
-    ops->codec_rw = (ProWm8962RwFn)(uintptr_t)PRO_AUD_FW_CODEC_RW_ADDR;
-    /* NOTE: 0x01295BBC expects r0=void(**cb_slot)(void) — do NOT bind as void(void)! */
-#endif
-}
-
-static inline u32 aud_live_is_safe_task_ctx(void) {
-#if defined(__arm__)
-    u32 cpsr = 0u;
-    __asm__ volatile("mrs %0, cpsr" : "=r"(cpsr));
-    u32 mode = cpsr & 0x1Fu;
-    /* Reject FIQ(0x11), IRQ(0x12), ABT(0x17), UND(0x1B) and IRQ-masked critical sections. */
-    if (mode == 0x11u || mode == 0x12u || mode == 0x17u || mode == 0x1Bu || (cpsr & 0x80u) != 0u) {
-        return 0u;
-    }
-#endif
-    return 1u;
-}
-
 static inline u32 aud_live_valid_sdram_span(const u8 *ptr, u32 byte_len) {
     if (ptr == NULL || byte_len == 0u) {
         return 0u;
@@ -1667,52 +1402,87 @@ static inline u32 aud_live_valid_sdram_span(const u8 *ptr, u32 byte_len) {
     return 1u;
 }
 
-void gfx_pro_audio_hw_sync_hook(void) {
-    u32 mode = aud_live_get_mode();
-    if (mode == 0u && __atomic_load_n(&g_aud_hw_unlocked, __ATOMIC_ACQUIRE) == 0u) {
-        return; /* Fast zero-overhead stock passthrough */
-    }
-    if (aud_live_is_safe_task_ctx() == 0u) {
-        return; /* Never call blocking SPI-0 wm8962_rw (0x01291EF8) from ISR/IRQ-off context */
-    }
-    u32 expected = 0u;
-    if (!__atomic_compare_exchange_n(&g_aud_hw_busy, &expected, 1u, 0,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        return;
-    }
+#if defined(__arm__)
+#define AUD_CTX(type, at) (*(const volatile type *)(uintptr_t)(PRO_AUD_FW_TSK_AUDIO_CTX_ADDR + (at)))
+#define AUD_RW   ((ProWm8962RwFn)(uintptr_t)PRO_AUD_FW_CODEC_RW_ADDR)
 
-    ProWm8962Ops ops;
-    aud_live_fill_hw_ops(&ops);
-    if (ops.eeprom_mirror != NULL) {
-        if (mode == 0u) {
-            if (g_aud_hw_unlocked != 0u) {
-                (void)pro_wm8962_restore_stock(&g_aud_unlock_st, &ops);
-                __atomic_store_n(&g_aud_hw_unlocked, 0u, __ATOMIC_RELEASE);
-                __atomic_fetch_add(&g_pro_audio_live_telem.hw_restores, 1u, __ATOMIC_RELAXED);
-            }
-        } else if (mode == 2u || mode == 3u) {
-            if (g_aud_unlock_st.magic != PRO_AUD_SNAP_MAGIC) {
-                (void)pro_wm8962_unlock_init(&g_aud_unlock_st, &ops);
-            }
-            /* Soft-knee -3.00 dBFS DRC limiter; mode 3 also unlocks 0.75 dB fine PGA curve */
-            (void)pro_wm8962_apply_soft_knee_limiter(&g_aud_unlock_st, &ops, 300u);
-            if (mode == 3u) {
-                (void)pro_wm8962_apply_fine_pga_curve(&g_aud_unlock_st, &ops, WM8962_PGA_CODE_0DB, 0u);
-            }
-            __atomic_store_n(&g_aud_hw_unlocked, 1u, __ATOMIC_RELEASE);
-            __atomic_fetch_add(&g_pro_audio_live_telem.hw_syncs, 1u, __ATOMIC_RELAXED);
-        }
-        g_pro_audio_live_telem.last_mode = mode;
-    }
+static u32 g_aud_int_all;   /* the internal microphone's gain step also has to write its other limiter registers */
 
-    __atomic_store_n(&g_aud_hw_busy, 0u, __ATOMIC_RELEASE);
+static u32 g_aud_clip_mode; /* the choice an open clip keeps from start to end */
+static u32 g_aud_pending;   /* a choice the chip does not have yet */
+
+/* Stock's recorder task puts the clip's context here when it opens a clip, and all ones when it is closed. The
+ * word is 0 before the first clip. */
+static u32 aud_clip_open(void) {
+    return *(const volatile u32 *)(uintptr_t)PRO_AUD_FW_REC_LINK_ADDR + 1u > 1u;
 }
 
-void gfx_pro_audio_wave_block_hook(u8 *packed24_ptr, u32 byte_len) {
+/* The choice to use now, for the chip and for the samples: the menu's, or in a clip the one it started with. */
+static u32 aud_mode(void) {
+    return aud_clip_open() ? __atomic_load_n(&g_aud_clip_mode, __ATOMIC_ACQUIRE) : aud_live_get_mode();
+}
+
+/* In stock's audio task, in place of its call that writes one chip register. No lock and no wait. */
+static i32 aud_write(u32 reg, u16 *val, u32 external) {
+    u32 mode = aud_mode();
+    u32 copy = *(const volatile u32 *)(uintptr_t)PRO_AUD_FW_EEPROM_PTR_ADDR;
+    if (mode < 2u || copy < PRO_AUD_MIN_VALID_SDRAM_PTR || copy > 0x3FF00000u) return AUD_RW((u16)reg, val);
+    ProAudChipState s = {
+        .copy = (const u8 *)(uintptr_t)copy, .level = external ? AUD_CTX(i32, 0xF58u) : AUD_CTX(i32, 0xF54u),
+        .mode = (u8)mode, .external = (u8)external, .line = AUD_CTX(u8, 0xF64u), .limiter = AUD_CTX(u8, 0xF5Cu)
+    };
+    u16 ours = pro_audio_chip_value(&s, reg, *val);
+    g_pro_audio_live_telem.last_mode = mode;
+    __atomic_fetch_add(&g_pro_audio_live_telem.chip_writes, 1u, __ATOMIC_RELAXED);
+    return AUD_RW((u16)reg, &ours);
+}
+
+i32 gfx_pro_audio_write_int(u32 reg, u16 *val) {
+    /* Only stock's full set writes this register, and it writes the others too. */
+    if (reg == WM8962_REG_DRC_2) __atomic_store_n(&g_aud_int_all, 0u, __ATOMIC_RELEASE);
+    return aud_write(reg, val, 0u);
+}
+
+i32 gfx_pro_audio_write_ext(u32 reg, u16 *val) { return aud_write(reg, val, 1u); }
+
+/* The last limiter register of an internal gain step. A full set still due when a clip has just opened is
+ * written all the same: it holds the choice of this clip, and without it the limiter would run with a mix. */
+i32 gfx_pro_audio_write_int_last(u32 reg, u16 *val) {
+    i32 result = aud_write(reg, val, 0u);
+    if (__atomic_load_n(&g_aud_int_all, __ATOMIC_ACQUIRE))
+        ((void (*)(void))(uintptr_t)PRO_AUD_FW_INT_LIMITER_ADDR)();
+    return result;
+}
+
+/* Take a new choice over, unless a clip is open. Sends stock's own message for a new level, with the level in
+ * use, so its audio task writes the chip again. */
+static void aud_take_over(void) {
+    if (aud_clip_open()) return;
     u32 mode = aud_live_get_mode();
-    u32 ltc_on = aud_tc_ltc_is_active();
-    if ((mode == 0u && ltc_on == 0u) || packed24_ptr == NULL || byte_len < 6u) {
-        return; /* 100% stock passthrough */
+    if (__atomic_load_n(&g_aud_clip_mode, __ATOMIC_ACQUIRE) != mode)
+        __atomic_store_n(&g_aud_clip_mode, mode, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&g_aud_pending, __ATOMIC_ACQUIRE) ||
+        !__atomic_exchange_n(&g_aud_pending, 0u, __ATOMIC_ACQ_REL)) return;
+    u32 external = AUD_CTX(u8, 0xF63u);
+    i32 level = external ? AUD_CTX(i32, 0xF58u) : AUD_CTX(i32, 0xF54u);
+    if (external > 1u || level < -1 || level > 25) return;
+    __atomic_store_n(&g_aud_int_all, !external, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_pro_audio_live_telem.chip_refreshes, 1u, __ATOMIC_RELAXED);
+    ((i32 (*)(i32))(uintptr_t)(external ? PRO_AUD_FW_SEND_EXT_LEVEL_ADDR : PRO_AUD_FW_SEND_INT_LEVEL_ADDR))(level);
+}
+
+/* AUDIO FILTER has just been chosen. In a clip it waits for the recorder task, see the receive hook. */
+void gfx_pro_audio_filter_chosen(void) {
+    __atomic_store_n(&g_aud_pending, 1u, __ATOMIC_RELEASE);
+    aud_take_over();
+}
+#else
+#define aud_mode aud_live_get_mode
+#endif
+
+static void aud_wave_block(u8 *packed24_ptr, u32 byte_len, u32 mode, u32 ltc_on) {
+    if (packed24_ptr == NULL || byte_len < 6u || byte_len % 6u != 0u) {
+        return;
     }
     u32 frames = byte_len / 6u;
     if (frames == 0u || frames > 4096u) {
@@ -1766,59 +1536,97 @@ void gfx_pro_audio_wave_block_hook(u8 *packed24_ptr, u32 byte_len) {
     __atomic_store_n(&g_aud_wave_busy, 0u, __ATOMIC_RELEASE);
 }
 
+/* The 24-bit capture run of the wave task at 0x018C2A00. The meter at 0x0129B6C8
+ * and the recorder's "block finished" message 0x128E both bring the samples up to
+ * date, whichever comes first, so the recorder never gets an unfiltered block. */
+typedef struct { u32 start, frames, tag; } AudBlock;
+typedef struct {
+    u8 other[0x48];
+    volatile u32 meter_i, meter_at, bits, finished, supplied, queued;
+    u8 more[8];
+    AudBlock block[128];
+} AudRun;
+_Static_assert(__builtin_offsetof(AudRun, finished) == 0x54 && __builtin_offsetof(AudRun, block) == 0x68, "stock layout");
+static struct { u32 lock, i, meter; uintptr_t at; } aud_cur; /* next sample to process; at 0: nothing known */
+
+static uintptr_t aud_block_end(const AudRun *r, u32 i) { return r->block[i].start + r->block[i].frames * 6u; }
+
+/* Process up to `end` in block `last`. The DMA may still be writing the cache line
+ * of `end`: cleaning that line would put old bytes over new samples, so it waits. */
+static void aud_catch_up(const AudRun *r, u32 last, uintptr_t end, u32 mode, u32 ltc_on) {
+    uintptr_t safe = end & ~(uintptr_t)63u;
+    i32 ahead = (i32)((last - aud_cur.i) << 25) >> 25;
+    for (; ahead >= 0; ahead--) {
+        uintptr_t stop = ahead ? aud_block_end(r, aud_cur.i) : end;
+        if (stop > safe && stop <= end) stop = safe;
+        while (aud_cur.at + 6u <= stop) {
+            u32 n = (u32)(stop - aud_cur.at) / 6u;
+            if (n > 4096u) n = 4096u;
+            aud_wave_block((u8 *)aud_cur.at, n * 6u, mode, ltc_on);
+            aud_cur.at += n * 6u;
+        }
+        if (!ahead || aud_cur.at != aud_block_end(r, aud_cur.i)) return;
+        aud_cur.i = (aud_cur.i + 1u) & 127u;
+        aud_cur.at = r->block[aud_cur.i].start;
+    }
+}
+
+static u32 aud_enter(void) {
+    for (u32 n = 0; __atomic_exchange_n(&aud_cur.lock, 1u, __ATOMIC_ACQUIRE); n++) {
+        if (n == 20u) return 0u;
 #if defined(__arm__)
-__attribute__((naked, used)) static void stock_audio_int_gain_resume(void) {
-    __asm__ volatile(
-        ".word 0xe92d4800\n" /* push {r11, lr} */
-        ".word 0xe28db004\n" /* add  r11, sp, #4 */
-        ".word 0xe24dd008\n" /* sub  sp, sp, #8 */
-        ".word 0xe3a03000\n" /* mov  r3, #0 */
-        "ldr   pc, [pc, #-4]\n"
-        ".word 0x01294944\n"
-    );
+        ((void (*)(u32))0x012B60A4u)(1u);
+#endif
+    }
+    return 1u;
 }
 
-__attribute__((naked, used)) static void stock_audio_ext_gain_resume(void) {
-    __asm__ volatile(
-        ".word 0xe240301a\n" /* sub  r3, r0, #26 */
-        ".word 0xe373001c\n" /* cmn  r3, #28 */
-        ".word 0x912fff1e\n" /* bxls lr */
-        "ldr   pc, [pc, #-4]\n"
-        ".word 0x01294b00\n"
-    );
+/* Meter pass: it scans from block i, address at, to the DMA position. */
+void gfx_pro_audio_meter_hook(const AudRun *r, u32 i, uintptr_t at, uintptr_t position) {
+    u32 mode = aud_mode(), ltc_on = aud_tc_ltc_is_active();
+    if ((mode == 0u && ltc_on == 0u) || !aud_enter()) {
+        if (mode == 0u && ltc_on == 0u) aud_cur.at = 0u;
+        aud_cur.meter = 0u; /* keep the place next time */
+        return; /* 100% stock passthrough */
+    }
+    if (!aud_cur.at || (aud_cur.meter && aud_cur.meter != at)) { /* a new run, or just switched on */
+        aud_cur.i = i;
+        aud_cur.at = i ? at : r->block[0].start;
+    }
+    aud_cur.meter = (u32)position;
+    for (u32 n = 0; n < 128u; n++, i = (i + 1u) & 127u)
+        if (position > r->block[i].start && position <= aud_block_end(r, i)) {
+            aud_catch_up(r, i, position, mode, ltc_on);
+            break;
+        }
+    __atomic_store_n(&aud_cur.lock, 0u, __ATOMIC_RELEASE);
 }
 
-__attribute__((naked)) void gfx_pro_tramp_audio_int_gain(void) {
-    __asm__ volatile(
-        "push  {r4, lr}\n"
-        "bl    stock_audio_int_gain_resume\n"
-        "bl    gfx_pro_audio_hw_sync_hook\n"
-        "pop   {r4, pc}\n"
-    );
+/* The recorder task received message 0x128E: every block before `finished` is complete. */
+void gfx_pro_audio_block_hook(const AudRun *r) {
+    u32 mode = aud_mode(), ltc_on = aud_tc_ltc_is_active();
+    if ((mode == 0u && ltc_on == 0u) || r->bits != 24u || !aud_enter()) return;
+    u32 finished = r->finished, last = (finished - 1u) & 127u;
+    /* First block of a new run (stock clears the table at each start) that the meter has not begun. */
+    if (finished - 1u < 2u && !r->block[127].start && (!aud_cur.at || aud_cur.meter != r->meter_at)) {
+        aud_cur.i = 0u;
+        aud_cur.meter = r->meter_at;
+        aud_cur.at = r->block[0].start;
+    }
+    if (aud_cur.at) aud_catch_up(r, last, aud_block_end(r, last), mode, ltc_on);
+    __atomic_store_n(&aud_cur.lock, 0u, __ATOMIC_RELEASE);
 }
 
-__attribute__((naked)) void gfx_pro_tramp_audio_ext_gain(void) {
-    __asm__ volatile(
-        "push  {r4, lr}\n"
-        "bl    stock_audio_ext_gain_resume\n"
-        "bl    gfx_pro_audio_hw_sync_hook\n"
-        "pop   {r4, pc}\n"
-    );
-}
-
+#if defined(__arm__)
 /* Hook @ 0x0129B7D0 (exp 0xE3A0E000 `mov lr, #0`): r12=cur, r4=desc_start, r6=desc_frames, r5=end */
 __attribute__((naked)) void gfx_pro_tramp_wave_first(void) {
     __asm__ volatile(
         "push  {r0-r12, lr}\n"
-        "add   r2, r4, r6, lsl #1\n"
-        "add   r2, r2, r6, lsl #2\n" /* r2 = r4 + r6 * 6 */
-        "cmp   r2, r5\n"
-        "movhi r2, r5\n"
-        "cmp   r2, r12\n"
-        "subhi r1, r2, r12\n"
-        "movls r1, #0\n"
-        "mov   r0, r12\n"
-        "bl    gfx_pro_audio_wave_block_hook\n"
+        "mov   r0, r10\n"
+        "mov   r1, r9\n"
+        "mov   r2, r12\n"
+        "mov   r3, r5\n"
+        "bl    gfx_pro_audio_meter_hook\n"
         "pop   {r0-r12, lr}\n"
         ".word 0xe3a0e000\n" /* mov lr, #0 */
         "ldr   pc, [pc, #-4]\n"
@@ -1826,50 +1634,31 @@ __attribute__((naked)) void gfx_pro_tramp_wave_first(void) {
     );
 }
 
-/* Hook @ 0x0129B870 (exp 0xE1A0C004 `mov r12, r4`): r4=desc_start, r6=desc_frames, r5=end */
-__attribute__((naked)) void gfx_pro_tramp_wave_wrap(void) {
-    __asm__ volatile(
-        "push  {r0-r12, lr}\n"
-        "add   r2, r4, r6, lsl #1\n"
-        "add   r2, r2, r6, lsl #2\n" /* r2 = r4 + r6 * 6 */
-        "cmp   r2, r5\n"
-        "movhi r2, r5\n"
-        "cmp   r2, r4\n"
-        "subhi r1, r2, r4\n"
-        "movls r1, #0\n"
-        "mov   r0, r4\n"
-        "bl    gfx_pro_audio_wave_block_hook\n"
-        "pop   {r0-r12, lr}\n"
-        ".word 0xe1a0c004\n" /* mov r12, r4 */
-        "ldr   pc, [pc, #-4]\n"
-        ".word 0x0129b874\n"
-    );
+/* Replaces the recorder task's receive call at 0x0232C824 (queue 32, buffer 0x02D6A730). This task also opens and
+ * closes every clip while it handles a message. So a choice made in a clip is taken over before the task waits
+ * again, once the clip is closed, or else when the next message arrives, before that one can open a clip. */
+i32 gfx_pro_audio_recorder_receive(u32 queue, u16 *message, i32 wait) {
+    aud_take_over();
+    i32 result = ((i32 (*)(u32, u16 *, i32))0x012B6EE8u)(queue, message, wait);
+    aud_take_over();
+    if (!result && *message == 0x128Eu) gfx_pro_audio_block_hook((const AudRun *)0x018C2A00u);
+    return result;
 }
 #else
-void gfx_pro_tramp_audio_int_gain(void) {}
-void gfx_pro_tramp_audio_ext_gain(void) {}
 void gfx_pro_tramp_wave_first(void) {}
-void gfx_pro_tramp_wave_wrap(void) {}
+i32 gfx_pro_audio_recorder_receive(u32 queue, u16 *message, i32 wait) { (void)queue; (void)message; (void)wait; return -1; }
 #endif
 
 u32 gfx_pro_audio_get_hooks(ProAudioHookDesc *out_hooks, u32 max_hooks) {
-    if (out_hooks == NULL || max_hooks < 4u) {
+    if (out_hooks == NULL || max_hooks < 2u) {
         return 0u;
     }
-    out_hooks[0].hook_addr  = PRO_AUD_HOOK_INT_GAIN_ADDR;
-    out_hooks[0].tramp_addr = (u32)(uintptr_t)&gfx_pro_tramp_audio_int_gain;
-    out_hooks[0].exp_orig   = 0xE92D4800u;
+    out_hooks[0].hook_addr  = PRO_AUD_HOOK_WAVE_FIRST_ADDR;
+    out_hooks[0].tramp_addr = (u32)(uintptr_t)&gfx_pro_tramp_wave_first;
+    out_hooks[0].exp_orig   = 0xE3A0E000u;
 
-    out_hooks[1].hook_addr  = PRO_AUD_HOOK_EXT_GAIN_ADDR;
-    out_hooks[1].tramp_addr = (u32)(uintptr_t)&gfx_pro_tramp_audio_ext_gain;
-    out_hooks[1].exp_orig   = 0xE240301Au;
-
-    out_hooks[2].hook_addr  = PRO_AUD_HOOK_WAVE_FIRST_ADDR;
-    out_hooks[2].tramp_addr = (u32)(uintptr_t)&gfx_pro_tramp_wave_first;
-    out_hooks[2].exp_orig   = 0xE3A0E000u;
-
-    out_hooks[3].hook_addr  = PRO_AUD_HOOK_WAVE_WRAP_ADDR;
-    out_hooks[3].tramp_addr = (u32)(uintptr_t)&gfx_pro_tramp_wave_wrap;
-    out_hooks[3].exp_orig   = 0xE1A0C004u;
-    return 4u;
+    out_hooks[1].hook_addr  = PRO_AUD_HOOK_RECEIVE_ADDR;
+    out_hooks[1].tramp_addr = (u32)(uintptr_t)&gfx_pro_audio_recorder_receive;
+    out_hooks[1].exp_orig   = 0xEBBE29AFu;
+    return 2u;
 }

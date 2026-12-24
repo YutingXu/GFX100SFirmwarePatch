@@ -1,0 +1,251 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GFX100S · Menu text comparison</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f6f6f2;color:#212e32;font:15px/1.45 system-ui,sans-serif}
+main{max-width:1440px;margin:auto;padding:26px 4vw 60px}
+h1{font-size:clamp(24px,3vw,40px);letter-spacing:-.045em;margin:6px 0}
+h2{font-size:20px;margin:0 0 5px}
+p{margin:6px 0 12px;max-width:90ch}
+small,code,label,.meta{font:12px/1.5 ui-monospace,monospace;color:#516369}
+small{display:block;overflow-wrap:anywhere}
+header code{color:#006450;letter-spacing:.12em;font-weight:bold}
+nav{display:flex;align-items:end;flex-wrap:wrap;gap:10px;background:#f6f6f2;padding:14px 0;border-bottom:1px solid #cdd6d1}
+label{display:grid;gap:4px;flex:1}
+select,input{font:15px system-ui;color:inherit;background:white;border:1px solid #b6c3bd;border-radius:5px;padding:8px;min-width:0;width:100%}
+label:nth-child(2){flex:.48}label:nth-child(3){flex:1.3}
+#counts{margin:12px 0;color:#006450;font-weight:600}
+article{margin:30px 0}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start;margin-top:12px}
+section{min-width:0;background:white;border:1px solid #d8dedc;border-radius:7px;overflow:hidden}
+h3{margin:0;background:#e3e8e6;padding:10px 15px;font-size:14px}
+section+section h3{background:#115947;color:white}
+.item{padding:12px 15px;border-bottom:1px solid #e4e7e5}
+.item:last-child{border:0}
+.row{display:grid;grid-template-columns:75px 1fr;gap:6px;align-items:baseline;margin:5px 0}
+.text{white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:plaintext}
+.custom{color:#006450;font-weight:650}
+.match{background:#fff5cc}
+.options{margin:8px 0 0 10px;padding-left:12px;border-left:2px solid #cddecf}
+.options .row{grid-template-columns:58px 1fr}
+.options>div{border-top:1px solid #e4e7e5;margin-top:6px;padding-top:6px}
+details{padding:8px 0}summary{cursor:pointer;color:#30545c;font-weight:600}
+aside{padding:10px 16px;background:#e8eeec;border-radius:6px;margin:14px 0}
+canvas{background:#213137;margin:5px;vertical-align:middle}
+.badges{display:grid;grid-template-columns:repeat(4,1fr);align-items:center;text-align:center;max-width:780px}
+.badges canvas{margin:5px auto;max-width:95%}
+@media(min-width:950px){nav{position:sticky;top:0;z-index:1}}
+@media(max-width:850px){.pair{grid-template-columns:1fr}label,label:nth-child(n){flex:1 1 42%}}
+</style>
+<main>
+<header><code>GFX100S &nbsp; / &nbsp; 2.13 &nbsp; / &nbsp; OFFLINE REVIEW</code>
+<h1>Menu text comparison</h1>
+<p>Compare the original camera tables with the rows the packer installs. Search the menus by label, message ID or icon ID. Optional CUBE and FLOG builds show the rows the packer would add.</p></header>
+<nav>
+<label>Build<select id="profile"></select></label>
+<label>Language<select id="language"></select></label>
+<label>Menu<select id="table"></select></label>
+<label>Find text or ID<input id="query" type="search" placeholder="e.g. REALA ACE"></label>
+</nav>
+<div id="counts"></div>
+<aside>
+<details><summary>How to read the trace</summary>
+<p>Each pair shows all stock rows on the left and additions, edits and reordering on the right. Row indices start at zero. A search keeps the whole menu for context. Green text comes from an ASCII pointer. Stock IDs resolve through the selected language. Brackets preserve private glyph codes.</p>
+<p>Stock metadata gives the language record’s width, line step and per-line X/Y scales. Custom sizes are estimates from the measurement hook. Use these numbers to spot differences. They do not establish clipping. The browser uses system fonts. Custom icon samples come from the firmware renderer at their logical sizes. The asterisk on 50Mbps* identifies the override.</p>
+<p>Fields follow the 12 words in each row. Selected stock popups are expanded for comparison. All linked custom children are included. A row's presence does not guarantee the camera enables it in every mode.</p>
+</details>
+<details><summary>Live view and top LCD labels</summary>
+<p>These arrays are shared across builds. The numbers are mode indices. Index zero in the first two arrays clears the overlay. The log and film tags share the COLOR area. See MENU_TEXT.md for dynamic text and display conditions.</p>
+<div id="overlays"></div></details>
+<details id="film"><summary>Film badge lettering in the compiled payload</summary>
+<p>From top to bottom, the picker canisters, recording masks and info masks. These are the stored coverage values before compositing.</p>
+<div class="badges" id="badges"></div></details>
+<details><summary>Unmodified parent tables</summary><p id="unchanged"></p></details>
+</aside>
+<div id="results"></div>
+</main>
+<script type="application/json" id="data"><!--TRACE--></script>
+<script>
+"use strict";
+const raw = document.getElementById("data").textContent;
+if (raw.startsWith("{")) {
+  render(JSON.parse(raw));
+} else {
+  const file = document.createElement("input");
+  file.type = "file";
+  file.accept = ".json";
+  const prompt = document.createElement("label");
+  prompt.textContent = "Open a generated trace.json";
+  prompt.append(file);
+  const nav = document.querySelector("nav");
+  nav.before(prompt);
+  nav.style.display = "none";
+  file.onchange = async () => {
+    if (!file.files.length) return;
+    const data = JSON.parse(await file.files[0].text());
+    prompt.remove();
+    nav.style.display = "";
+    render(data);
+  };
+}
+function render(data) {
+const byId = id => document.getElementById(id);
+const profile = byId("profile"), lang = byId("language"), table = byId("table"), query = byId("query");
+const names = {
+  drive:"Drive",drive_alt:"Drive · Alternate",iq:"Image quality",afmf:"AF/MF",mov_afmf:"Movie AF/MF",
+  shooting:"Shooting",flash:"Flash",movie:"Movie",audio:"Audio",playback:"Playback",touch_set:"Touch screen",
+  screen_setup:"Screen",button_dial:"Button/dial",connection:"Connection",power_mgmt:"Power management",
+  fs_settings:"Film simulation",fs_mymenu:"Film simulation · My Menu",fs_fn_quick:"Film simulation · Fn",
+  mov_fs_settings:"Movie film simulation",mov_fs_mymenu:"Movie film simulation · My Menu",
+  mov_fs_fn_quick:"Movie film simulation · Fn",mov_fs_optimized:"Movie Optimized Control · Film simulation",
+  mov_fs_qmenu:"Movie film simulation · Q",
+  fs_qmenu:"Film simulation · Q",raw_rec:"RAW recording",mov_pixel:"Resolution",mov_pixel_q:"Resolution · Q",
+  mov_fps:"Frame rate",mov_fps_q:"Frame rate · Q",mov_bitrate:"Bit rate",mov_bitrate_q:"Bit rate · Q"
+};
+function nameOf(id) {
+  if (names[id]) return names[id];
+  const suffix = id.endsWith("_fn") ? " · Fn" : /_my(menu)?$/.test(id) ? " · My Menu" : "";
+  return (id.startsWith("mov_") ? "Movie " : "") +
+    (id.includes("face_eye") ? "Subject detection" : "MF assist") + suffix;
+}
+function add(parent, tag, text, cls) {
+  const el = document.createElement(tag);
+  if (text !== undefined) el.textContent = text;
+  if (cls) el.className = cls;
+  parent.append(el);
+  return el;
+}
+function glyphs(text) {
+  return text.replace(/[\ue100-\ue1ff]/g, c => String.fromCharCode(c.charCodeAt(0)-0xe100))
+    .replace(/[\ue000-\uf8ff]/g, c => "⟦"+c.charCodeAt(0).toString(16).toUpperCase()+"⟧");
+}
+function fieldName(id,n,child) {
+  if (n==="0") return "Header";
+  if (child && id.startsWith("drive")) return n==="3" ? "Title" : "Detail";
+  if (/^(mov_)?fs_/.test(id)) return {2:"Name",3:"Caption",7:"Short",10:"Guide 1",11:"Guide 2"}[n];
+  if (!child && /^mov_(fps|pixel|bitrate)/.test(id)) return n==="3" ? "Detail" : "Value";
+  if (!child && ["iq","afmf","mov_afmf","shooting","movie","audio","playback","flash"].includes(id)) return "Row";
+  return n==="1" ? "Short" : "Row";
+}
+function preview(parent, title, width, height, pixels) {
+  const canvas=add(parent,"canvas");
+  canvas.title=title;
+  canvas.setAttribute("aria-label",title);
+  canvas.width=width;canvas.height=height;
+  const ctx=canvas.getContext("2d");
+  const image=ctx.createImageData(width,height);
+  for(let i=0;i<pixels.length;i++){
+    image.data.set([255,255,255,parseInt(pixels[i],16)*17],4*i);
+  }
+  ctx.putImageData(image,0,0);
+}
+function fields(parent,id,props,child=false) {
+  const icons = [], seen = new Set();
+  for (const [n,f] of Object.entries(props)) {
+    if (f.icon) {
+      icons.push("w"+n+" "+f.icon+" "+f.size.join("×"));
+      seen.add(f.icon);
+      continue;
+    }
+    const row = add(parent,"div",undefined,"row");
+    add(row,"code","w"+n+" "+(fieldName(id,n,child)||"Text"));
+    const cell = add(row,"div");
+    if (f.msg) {
+      const m = data.languages[lang.value][f.msg];
+      add(cell,"div",m.lines.map(l=>glyphs(l.text)).join("\n"),"text");
+      add(cell,"small",f.msg+" · "+m.width+" × "+m.step+" · "+m.lines.map(l=>l.x+"/"+l.y).join(", "));
+    } else {
+      const lines=f.text.slice(0,data.metrics.limit).split("\n");
+      add(cell,"div",f.text,"text custom");
+      add(cell,"small",f.ptr+" · "+Math.min(1024,data.metrics.advance*Math.max(...lines.map(l=>l.length)))+
+          " × "+Math.min(240,data.metrics.step*lines.length)+" estimated");
+    }
+  }
+  if(icons.length) add(parent,"small",icons.join("  ·  "));
+  for (const key of seen) {
+    const icon=data.icons[key];
+    if(icon) preview(parent,key,...icon.size,icon.pixels);
+  }
+  if(!Object.keys(props).length) add(parent,"small","No populated fields");
+}
+function showRow(section,id,row,stock) {
+  const box = add(section,"div",undefined,"item");
+  const index = stock ? row.before : row.index;
+  add(box,"small","#"+index+"  ·  "+row.value+(stock?"":"  ·  "+row.state+
+    (row.before!==null && row.before!==index?" from #"+row.before:"")));
+  fields(box,id,stock && row.original || row.fields);
+  if (!row.child) return;
+  if (!row.options) {add(box,"small","Child "+row.child);return}
+  const options = add(box,"div",undefined,"options");
+  add(options,"small","Child "+row.child+" · group "+row.options.group);
+  for (const option of row.options.rows) {
+    const item=add(options,"div");
+    add(item,"small",option.value);
+    fields(item,id,option.fields,true);
+  }
+}
+function draw() {
+  const results = byId("results");
+  results.replaceChildren();
+  const needle = query.value.trim().toLowerCase();
+  const tables = data.profiles[profile.value];
+  let total=0, added=0, edits=0, moves=0;
+  for (const t of tables) {
+    if (table.value && table.value!==t.name) continue;
+    const article = document.createElement("article");
+    add(article,"h2",nameOf(t.name));
+    add(article,"small",[t.name,t.address,"kind "+t.kind,"group "+t.group,"entries "+t.entries,"props "+t.props].join("  ·  "));
+    const pair=add(article,"div",undefined,"pair");
+    const left=add(pair,"section"),right=add(pair,"section");
+    const stock=t.rows.filter(r=>r.before!==null).sort((a,b)=>a.before-b.before);
+    const delta=t.rows.filter(r=>r.state!=="stock");
+    add(left,"h3","Stock · "+stock.length);
+    add(right,"h3","Changes · "+delta.length);
+    for(const r of stock) showRow(left,t.name,r,true);
+    for(const r of delta) showRow(right,t.name,r,false);
+    if(!delta.length) add(right,"p","Original rows preserved.","item");
+    if(needle) {
+      if(!article.textContent.toLowerCase().includes(needle)) continue;
+      for(const box of article.querySelectorAll(".item")) {
+        if(box.textContent.toLowerCase().includes(needle)) box.classList.add("match");
+      }
+    }
+    results.append(article);
+    total++;
+    added+=delta.filter(r=>r.state==="added").length;
+    edits+=delta.filter(r=>r.state==="changed").length;
+    moves+=delta.filter(r=>r.state==="moved").length;
+  }
+  byId("counts").textContent=total+" tables shown   ·   "+added+" rows added   ·   "+edits+" edited   ·   "+moves+" only reordered";
+  if(!total) add(results,"p",tables.length?"No matching menu in this build.":"The minimal profile keeps all menus stock.");
+}
+function changeBuild(){
+  const prev=table.value, tables=data.profiles[profile.value];
+  table.replaceChildren(new Option("All patched tables",""));
+  for(const t of tables) table.add(new Option(nameOf(t.name),t.name));
+  if(tables.some(t=>t.name===prev)) table.value=prev;
+  byId("unchanged").textContent=data.parents.filter(n=>!tables.some(t=>t.name===n)).join(", ");
+  draw();
+}
+for(const title of Object.keys(data.profiles)) profile.add(new Option(title,title));
+for(const key of Object.keys(data.languages)) lang.add(new Option(key,key));
+profile.value="full";
+profile.onchange=changeBuild;
+lang.onchange=table.onchange=query.oninput=draw;
+for(const [surface,labels] of Object.entries(data.overlays)){
+  add(byId("overlays"),"strong",surface);
+  add(byId("overlays"),"p",labels.map((s,i)=>labels.length===1?s:i+" "+(s||"—")).join("  ·  "));
+}
+const films=data.profiles["full + CUBE + FLOG"].find(t=>t.name==="fs_settings");
+for(const row of films.rows.filter(r=>r.state==="added")) add(byId("badges"),"small",row.fields[2].text);
+for(const mask of data.masks) for(const pixels of mask.data){
+  preview(byId("badges"),mask.symbol,mask.width,mask.height,pixels);
+}
+changeBuild();
+}
+</script>
+</html>

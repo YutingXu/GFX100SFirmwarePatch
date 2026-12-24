@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S 2.13 Pro AF-C & System Accelerators — Drop-In ABI Replacements
  *

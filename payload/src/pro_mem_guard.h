@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S 2.13 Compact Runtime Memory Guard Layer (`pro_mem_guard.h`)
  *
@@ -27,7 +28,7 @@
 #define PRO_GUARD_TELEM_ADDR      0x0089F980u
 #define PRO_GUARD_TELEM_MAGIC     0x31444750u /* 'PGD1' */
 #define PRO_GUARD_TELEM_INITING   0x54494E49u /* 'INIT' CAS sentinel for 4-core SMP cold-init */
-#define PRO_GUARD_TELEM_VERSION   1u
+#define PRO_GUARD_TELEM_VERSION   2u
 #define PRO_GUARD_HOOK_SLOTS      4u
 
 /* Catalog-verified GFX100S 2.13 address boundaries */
@@ -61,7 +62,7 @@ enum {
 /* Exact 128-byte (32 x u32 = 2 Cortex-A7 cache lines) telemetry layout @ 0x0089F980 */
 typedef struct {
     u32 magic;                               /* +0x00: 'PGD1' (0x31444750) */
-    u32 version;                             /* +0x04: PRO_GUARD_TELEM_VERSION (1) */
+    u32 version;                             /* +0x04: PRO_GUARD_TELEM_VERSION */
     u32 seq;                                 /* +0x08: seqlock (even=stable, odd=updating) */
     u32 active_hook_depth;                   /* +0x0C: atomic count of cores inside mod hooks */
     u32 reject_total;                        /* +0x10: total rejected/clamped guard events */
@@ -79,7 +80,12 @@ typedef struct {
     u32 min_sp_seen[PRO_GUARD_HOOK_SLOTS];   /* +0x40..+0x4F: lowest SP observed per hook slot */
     u32 max_sp_seen[PRO_GUARD_HOOK_SLOTS];   /* +0x50..+0x5F: highest SP observed per hook slot */
     u32 hook_enter_cnt[PRO_GUARD_HOOK_SLOTS];/* +0x60..+0x6F: entry counts per hook slot */
-    u32 reserved[4];                         /* +0x70..+0x7F: zero-padded to exact 128 B */
+    /* Version 2 uses the four former padding words. One mask bit per hook slot.
+     * Corrections occur before entering C. Warnings are sampled inside C. */
+    u32 lcdc1_realign_count;                 /* +0x70: extra word saved at display entry */
+    u32 lcdc1_last_realign_sp;               /* +0x74: input SP before that save */
+    u32 stack_alignment_mask;                /* +0x78: hooks with an unaligned SP */
+    u32 stack_range_mask;                    /* +0x7C: hooks outside the DRAM bounds */
 } ProGuardTelem;
 
 _Static_assert(sizeof(ProGuardTelem) == 128u, "ProGuardTelem must be exactly 128 bytes");
@@ -104,6 +110,7 @@ static inline u32 gfx_pro_valid_sync_hook_addr(u32 addr) {
 
 void gfx_pro_guard_clean_dcache(u32 addr, u32 len);
 void gfx_pro_guard_init(void);
+void gfx_pro_guard_lcdc1_realign(u32 incoming_sp);
 void gfx_pro_guard_hook_enter(u32 slot);
 void gfx_pro_guard_hook_exit(u32 slot);
 void gfx_pro_guard_record_fault(u32 err_code, u32 bad_addr, u32 bad_aux);

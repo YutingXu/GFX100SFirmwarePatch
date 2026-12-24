@@ -2,7 +2,7 @@
  * GFX100S 2.13 Real-Camera Autonomous HIL Bridge Endpoint (`0x0089F700`, 'HIL1')
  * + Hardware Microsecond Timing / Perf Ring (`0x0089F740..0x0089F7FF`, 'PRF1')
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Strictly freestanding integer C (`-mcpu=cortex-a7 -mfpu=vfpv4-d16 -Os`):
  *   ZERO NEON, ZERO D16..D31, ZERO VFP math, ZERO libc *UND*, ZERO div64.
@@ -25,8 +25,6 @@
 #endif
 
 #if defined(__arm__)
-extern uint32_t pro_format_vid_ee_sync(void) __attribute__((weak));
-extern uint32_t pro_format_vid_ee_restore(void) __attribute__((weak));
 #endif
 
 /* Verified physical key codes from catalog/firmware/gfx100s/2.13/control-ids.generated.json
@@ -131,7 +129,7 @@ static void hil_zero_sys(ProHilSysSnapshot *s) {
     s->menu_cur_idx = 0u;
     s->lcdc1_hits = 0u;
     s->af_status = 0u;
-    s->card_storing = 0u;
+    s->card_storing = PRO_HIL_CARD_UNKNOWN;
     s->tmr7_reload = 0u;
 }
 
@@ -279,7 +277,7 @@ PRO_HIL_NO_NEON
 uint32_t gfx_pro_hil_obs_step(ProPerfRing *ring, uint32_t now_us,
                               uint32_t scr_no, uint32_t af_status,
                               uint32_t card_storing) {
-    uint32_t card = (card_storing != 0u) ? 1u : 0u;
+    uint32_t card = (card_storing <= 1u) ? card_storing : PRO_HIL_CARD_UNKNOWN;
     uint32_t events = 0u;
 
     if (!ring) {
@@ -336,7 +334,9 @@ uint32_t gfx_pro_hil_obs_step(ProPerfRing *ring, uint32_t now_us,
     }
 
     if (card != prev_card) {
-        if (card != 0u) {
+        if (card == PRO_HIL_CARD_UNKNOWN || prev_card == PRO_HIL_CARD_UNKNOWN) {
+            s_isr_t_busy = 0u;
+        } else if (card != 0u) {
             uint32_t dt = (s_isr_in_shot >= 2u)
                           ? hil_elapsed_us(now_us, s_isr_t_s2) : 0u;
             s_isr_t_busy = now_us;
@@ -405,6 +405,9 @@ static void hil_obs_tick(ProPerfRing *ring, const ProHilOps *ops) {
         }
     }
 
+    if (sys.card_storing > 1u && s_obs_state != 3u) {
+        s_obs_state = s_obs_af_seen ? 0u : 3u;
+    }
     if (s_obs_state == 1u) {
         if (sys.card_storing != 0u) {
             s_obs_t_busy = now;
@@ -584,6 +587,7 @@ static uint32_t hil_exec_shutter(ProPerfRing *ring, const ProHilOps *ops,
                 for (uint32_t guard = 0u; busy_cap > 0u && guard < 2000000u; guard++) {
                     uint32_t now = (uint32_t)ops->now_us(ops->ctx);
                     ops->read_sys(&sys, ops->ctx);
+                    if (sys.card_storing > 1u) break;
                     if (sys.card_storing != 0u) {
                         dt_busy = hil_elapsed_us(now, t_s2);
                         t_busy_abs = now;
@@ -603,6 +607,7 @@ static uint32_t hil_exec_shutter(ProPerfRing *ring, const ProHilOps *ops,
                     for (uint32_t guard = 0u; done_cap > 0u && guard < 4000000u; guard++) {
                         uint32_t now = (uint32_t)ops->now_us(ops->ctx);
                         ops->read_sys(&sys, ops->ctx);
+                        if (sys.card_storing > 1u) break;
                         if (sys.card_storing == 0u) {
                             dt_done = hil_elapsed_us(now, t_busy_abs);
                             if (ring) {
@@ -624,6 +629,9 @@ static uint32_t hil_exec_shutter(ProPerfRing *ring, const ProHilOps *ops,
 
     if (ops->read_sys) {
         ops->read_sys(&sys, ops->ctx);
+    }
+    if (sys.card_storing > 1u && (s_obs_state == 1u || s_obs_state == 2u)) {
+        s_obs_state = s_obs_af_seen ? 0u : 3u;
     }
     res[0] = t_start;
     res[1] = dt_af;
@@ -761,10 +769,11 @@ uint32_t gfx_pro_hil_service_with_ops(ProHilMailbox *mb, ProPerfRing *ring,
             ev56[i] = 0u;
         }
         ev56[0] = ev_id;
-        ev56[2] = cur_x;
-        ev56[3] = cur_y;
-        ev56[4] = prev_x;
-        ev56[5] = prev_y;
+        /* Word 2 is the panel's touch identifier. Stock stores x at word 3 (0x0124EA64). */
+        ev56[3] = cur_x;
+        ev56[4] = cur_y;
+        ev56[5] = prev_x;
+        ev56[6] = prev_y;
 
         int32_t rc = ops->tp_post(ev56, ops->ctx);
         res[0] = ev_id;
@@ -1002,9 +1011,8 @@ static void hw_read_sys(ProHilSysSnapshot *out, void *ctx) {
     out->menu_tbl     = *(volatile uint32_t *)(uintptr_t)PRO_HIL_FW_MENU_TBL_ADDR;
     out->menu_cur_idx = *(volatile uint32_t *)(uintptr_t)PRO_HIL_FW_MENU_CUR_IDX_ADDR;
     out->af_status    = *(volatile uint8_t  *)(uintptr_t)PRO_HIL_FW_AF_STATUS_ADDR;
-    uint32_t c0       = *(volatile uint8_t  *)(uintptr_t)PRO_HIL_FW_CARD_STORING_0;
-    uint32_t c1       = *(volatile uint8_t  *)(uintptr_t)PRO_HIL_FW_CARD_STORING_1;
-    out->card_storing = (c0 != 0u || c1 != 0u) ? 1u : 0u;
+    /* The two former sources are backup values for bTargetChase4 (key 0x4d6). */
+    out->card_storing = PRO_HIL_CARD_UNKNOWN;
     out->tmr7_reload  = *(volatile uint32_t *)(uintptr_t)PRO_HIL_HW_TMR7_RELOAD_ADDR;
     volatile uint32_t *prot = (volatile uint32_t *)(uintptr_t)PRO_HIL_FW_TELEM_PROT_ADDR;
     out->lcdc1_hits   = (prot[0] == PRO_HIL_FW_TELEM_PROT_MAGIC) ? prot[1] : 0u;
@@ -1099,11 +1107,6 @@ static uint32_t hw_set_movie_mode(uint32_t mode, uint32_t res[4], void *ctx) {
         *r31_fn  = PRO_HIL_FW_SW_RET0_FN;
         *r31_exp = 0u;
         hil_dsb_sy();
-#if defined(__arm__)
-        if (pro_format_vid_ee_sync != (uint32_t (*)(void))0) {
-            (void)pro_format_vid_ee_sync();
-        }
-#endif
     } else if (mode == PRO_HIL_MOVIE_STILL) {
         /* Deactivate MOVIE first -> dmb sy -> activate STILL */
         *r31_exp = 1u;
@@ -1112,22 +1115,12 @@ static uint32_t hw_set_movie_mode(uint32_t mode, uint32_t res[4], void *ctx) {
         *r32_fn  = PRO_HIL_FW_SW_RET0_FN;
         *r32_exp = 0u;
         hil_dsb_sy();
-#if defined(__arm__)
-        if (pro_format_vid_ee_restore != (uint32_t (*)(void))0) {
-            (void)pro_format_vid_ee_restore();
-        }
-#endif
     } else if (mode == PRO_HIL_MOVIE_RESTORE) {
         *r31_fn  = PRO_HIL_FW_SW_ROW31_STOCK;
         *r31_exp = 1u;
         *r32_fn  = PRO_HIL_FW_SW_ROW32_STOCK;
         *r32_exp = 1u;
         hil_dsb_sy();
-#if defined(__arm__)
-        if (pro_format_vid_ee_restore != (uint32_t (*)(void))0) {
-            (void)pro_format_vid_ee_restore();
-        }
-#endif
     }
 
     uint32_t r31_st = *(volatile uint8_t  *)(uintptr_t)PRO_HIL_FW_SW_ROW31_ST;
@@ -1151,46 +1144,6 @@ static uint8_t g_pro_imx461_dump_buf[PRO_HIL_IMX461_MAX_COUNT]
     __attribute__((aligned(64)));
 
 PRO_HIL_NO_NEON
-static uint32_t hil_is_exception_mode(void) {
-    uint32_t cpsr = 0u;
-    __asm__ volatile("mrs %0, cpsr" : "=r"(cpsr));
-    uint32_t mode = cpsr & 0x1Fu;
-    /* Reject FIQ (0x11), IRQ (0x12), ABT (0x17), UND (0x1B) for live SPI4 reads. */
-    return (mode == 0x11u || mode == 0x12u || mode == 0x17u || mode == 0x1Bu) ? 1u : 0u;
-}
-
-typedef struct {
-    uint32_t reg;
-    uint8_t  data[8];
-} Imx461ReadReq;
-
-PRO_HIL_NO_NEON
-static uint32_t hw_imx461_read_pure_ro(uint32_t reg, uint8_t *out_val) {
-    typedef int32_t (*spi4_read_fn)(Imx461ReadReq *req);
-    typedef void    (*spi4_flush_fn)(void);
-    spi4_read_fn  spi4_read  = (spi4_read_fn)(uintptr_t)PRO_HIL_FW_IMX461_SPI4_READ_FN;
-    spi4_flush_fn spi4_flush = (spi4_flush_fn)(uintptr_t)PRO_HIL_FW_IMX461_SPI4_FLUSH_FN;
-
-    for (uint32_t retry = 0u; retry < 3u; retry++) {
-        Imx461ReadReq req;
-        req.reg = reg;
-        for (uint32_t b = 0u; b < 8u; b++) {
-            req.data[b] = 0u;
-        }
-        int32_t rc = spi4_read(&req);
-        if (rc == 0) {
-            spi4_flush();
-            *out_val = req.data[0];
-            return PRO_HIL_OK;
-        }
-        /* Brief backoff if SPI4 was busy (0x81) during a live-view VD burst. */
-        for (volatile uint32_t d = 0u; d < 200u; d++) {
-        }
-    }
-    return PRO_HIL_ERR_BUSY;
-}
-
-PRO_HIL_NO_NEON
 static uint32_t hw_imx461_dump(uint32_t start, uint32_t count, uint32_t flags,
                                uint32_t res[7], void *ctx) {
     (void)ctx;
@@ -1205,35 +1158,8 @@ static uint32_t hw_imx461_dump(uint32_t start, uint32_t count, uint32_t flags,
             g_pro_imx461_dump_buf[i] = sh[start + i];
         }
     } else {
-        /* Pure read-only SPI4 cmd 0x82 (0 writes to 0x004F!): task context ONLY! */
-        if (hil_is_exception_mode()) {
-            return PRO_HIL_ERR_BUSY;
-        }
-        if ((flags & PRO_HIL_IMX461_FLAG_TBL255) != 0u) {
-            uint32_t avail = PRO_HIL_FW_IMX461_TBL0_COUNT - start;
-            n = (count < avail) ? count : avail;
-            const volatile uint32_t *tbl0 = (const volatile uint32_t *)(uintptr_t)PRO_HIL_FW_IMX461_TBL0_ADDR;
-            for (uint32_t i = 0u; i < n; i++) {
-                uint32_t reg = tbl0[(start + i) * 2u];
-                uint8_t val = 0u;
-                uint32_t rc = hw_imx461_read_pure_ro(reg, &val);
-                if (rc != PRO_HIL_OK) {
-                    return rc;
-                }
-                g_pro_imx461_dump_buf[i] = val;
-            }
-        } else {
-            uint32_t avail = 0x1000u - start;
-            n = (count < avail) ? count : avail;
-            for (uint32_t i = 0u; i < n; i++) {
-                uint8_t val = 0u;
-                uint32_t rc = hw_imx461_read_pure_ro(start + i, &val);
-                if (rc != PRO_HIL_OK) {
-                    return rc;
-                }
-                g_pro_imx461_dump_buf[i] = val;
-            }
-        }
+        /* No direct read of the sensor: stock's 0x023937C0 waits for the link without a limit (0x023938A4). */
+        return PRO_HIL_ERR_BAD_ARG;
     }
 
     for (uint32_t i = n; i < PRO_HIL_IMX461_MAX_COUNT; i++) {
@@ -1273,12 +1199,10 @@ static const ProHilOps kHwHilOps = {
 
 PRO_HIL_NO_NEON
 void gfx_pro_hil_obs_tick(void) {
-    /* ZERO-LOCK, ISR-safe fast path: read 4 RAM bytes/halfword; touch Timer 7 ONLY on change! */
+    /* The ISR observes screen and AF changes without polling either card. */
     uint32_t scr  = *(volatile uint16_t *)(uintptr_t)PRO_HIL_FW_LAST_SCR_NO_ADDR;
     uint32_t af   = *(volatile uint8_t  *)(uintptr_t)PRO_HIL_FW_AF_STATUS_ADDR;
-    uint32_t c0   = *(volatile uint8_t  *)(uintptr_t)PRO_HIL_FW_CARD_STORING_0;
-    uint32_t c1   = *(volatile uint8_t  *)(uintptr_t)PRO_HIL_FW_CARD_STORING_1;
-    uint32_t card = (c0 != 0u || c1 != 0u) ? 1u : 0u;
+    const uint32_t card = PRO_HIL_CARD_UNKNOWN;
 
     if (s_isr_inited &&
         scr == s_isr_prev_scr &&

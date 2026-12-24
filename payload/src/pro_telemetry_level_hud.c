@@ -3,7 +3,7 @@
  * & 3-Axis Electronic Level (Roll + Pitch + Relative Gyro ΔYaw°) OSD Module
  * (`pro_telemetry_level_hud.c`)
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Strictly freestanding ARMv7 Cortex-A7 (`-Os -mfpu=vfpv3-d16 -Wall -Wextra -Werror`):
  *   - 100% pure 32-bit integer / fixed-point math (ZERO VFP/NEON/D16..D31)
@@ -13,29 +13,23 @@
  */
 
 #include "pro_telemetry_level_hud.h"
+#include "pro_overlay_text.h"
+#include "pro_ui_style.h"
+#include "pro_live_tint.h"
 
-/* =========================================================================
- * XP4 LCDC1 ABGR8888 Straight-Alpha Pixel Helpers
- *   byte0 = Alpha, byte1 = Blue, byte2 = Green, byte3 = Red
- * ========================================================================= */
-static inline uint32_t hud_abgr(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    return (uint32_t)a |
-           ((uint32_t)b << 8) |
-           ((uint32_t)g << 16) |
-           ((uint32_t)r << 24);
-}
-
-#define COL_WHITE         hud_abgr(248u, 250u, 252u, 255u)
-#define COL_DIM_WHITE     hud_abgr(196u, 206u, 218u, 235u)
-#define COL_CYAN          hud_abgr( 82u, 228u, 255u, 255u)
-#define COL_GREEN_LOCK    hud_abgr( 46u, 236u, 114u, 255u)
-#define COL_AMBER_WARN    hud_abgr(255u, 194u,  36u, 255u)
-#define COL_RED_LIMIT     hud_abgr(255u,  72u,  64u, 255u)
-#define COL_USBC_BOLT     hud_abgr( 64u, 240u, 176u, 255u)
-#define COL_PILL_BG       hud_abgr( 10u,  14u,  20u, 172u)
-#define COL_PILL_BORDER   hud_abgr(120u, 136u, 156u, 160u)
-#define COL_OUTLINE_DARK  hud_abgr(  6u,   8u,  12u, 210u)
-#define COL_TICK_MINOR    hud_abgr(168u, 182u, 198u, 205u)
+/* The roles of docs/DESIGN_SYSTEM.md, in the colours of the theme in use. */
+#define HUD_COL(role, alpha) pro_live_tint((role) | (alpha))
+#define COL_WHITE         HUD_COL(UI_C_TEXT, 255u)
+#define COL_DIM_WHITE     HUD_COL(UI_C_QUIET, 235u)
+#define COL_CYAN          HUD_COL(UI_C_ACTIVE, 255u)
+#define COL_GREEN_LOCK    HUD_COL(UI_C_LOCKED, 255u)
+#define COL_AMBER_WARN    HUD_COL(UI_C_WARN, 255u)
+#define COL_RED_LIMIT     HUD_COL(UI_C_ALERT, 255u)
+#define COL_USBC_BOLT     HUD_COL(UI_C_ACTIVE, 255u)
+#define COL_PILL_BG       HUD_COL(UI_C_BACK, 172u)
+#define COL_PILL_BORDER   HUD_COL(UI_C_QUIET, 160u)
+#define COL_OUTLINE_DARK  HUD_COL(UI_C_BACK, 210u)
+#define COL_TICK_MINOR    HUD_COL(UI_C_QUIET, 205u)
 
 /* =========================================================================
  * Q14 Quarter-Wave Sine Table (0..90 deg inclusive, sin(deg) * 16384)
@@ -94,83 +88,6 @@ void pro_telem_sincos_cdeg_q14(int32_t angle_cdeg, int32_t *out_sin_q14, int32_t
 }
 
 /* =========================================================================
- * Compact Row-Major 5x7 Bitmap Font (MSB = leftmost column, bit 4..0)
- * ========================================================================= */
-static void hud_glyph_rows(char ch, uint8_t rows[7]) {
-    static const uint8_t kDigits[10][7] = {
-        {0x0Eu, 0x11u, 0x13u, 0x15u, 0x19u, 0x11u, 0x0Eu}, /* 0 */
-        {0x04u, 0x0Cu, 0x04u, 0x04u, 0x04u, 0x04u, 0x0Eu}, /* 1 */
-        {0x0Eu, 0x11u, 0x01u, 0x06u, 0x08u, 0x10u, 0x1Fu}, /* 2 */
-        {0x1Eu, 0x01u, 0x01u, 0x0Eu, 0x01u, 0x01u, 0x1Eu}, /* 3 */
-        {0x02u, 0x06u, 0x0Au, 0x12u, 0x1Fu, 0x02u, 0x02u}, /* 4 */
-        {0x1Fu, 0x10u, 0x1Eu, 0x01u, 0x01u, 0x11u, 0x0Eu}, /* 5 */
-        {0x0Eu, 0x10u, 0x1Eu, 0x11u, 0x11u, 0x11u, 0x0Eu}, /* 6 */
-        {0x1Fu, 0x01u, 0x02u, 0x04u, 0x08u, 0x08u, 0x08u}, /* 7 */
-        {0x0Eu, 0x11u, 0x11u, 0x0Eu, 0x11u, 0x11u, 0x0Eu}, /* 8 */
-        {0x0Eu, 0x11u, 0x11u, 0x0Fu, 0x01u, 0x01u, 0x0Eu}  /* 9 */
-    };
-    static const uint8_t kUpper[26][7] = {
-        {0x0Eu, 0x11u, 0x11u, 0x1Fu, 0x11u, 0x11u, 0x11u}, /* A */
-        {0x1Eu, 0x11u, 0x11u, 0x1Eu, 0x11u, 0x11u, 0x1Eu}, /* B */
-        {0x0Eu, 0x11u, 0x10u, 0x10u, 0x10u, 0x11u, 0x0Eu}, /* C */
-        {0x1Cu, 0x12u, 0x11u, 0x11u, 0x11u, 0x12u, 0x1Cu}, /* D */
-        {0x1Fu, 0x10u, 0x10u, 0x1Eu, 0x10u, 0x10u, 0x1Fu}, /* E */
-        {0x1Fu, 0x10u, 0x10u, 0x1Eu, 0x10u, 0x10u, 0x10u}, /* F */
-        {0x0Eu, 0x11u, 0x10u, 0x17u, 0x11u, 0x11u, 0x0Fu}, /* G */
-        {0x11u, 0x11u, 0x11u, 0x1Fu, 0x11u, 0x11u, 0x11u}, /* H */
-        {0x0Eu, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x0Eu}, /* I */
-        {0x07u, 0x02u, 0x02u, 0x02u, 0x12u, 0x12u, 0x0Cu}, /* J */
-        {0x11u, 0x12u, 0x14u, 0x18u, 0x14u, 0x12u, 0x11u}, /* K */
-        {0x10u, 0x10u, 0x10u, 0x10u, 0x10u, 0x10u, 0x1Fu}, /* L */
-        {0x11u, 0x1Bu, 0x15u, 0x15u, 0x11u, 0x11u, 0x11u}, /* M */
-        {0x11u, 0x19u, 0x15u, 0x13u, 0x11u, 0x11u, 0x11u}, /* N */
-        {0x0Eu, 0x11u, 0x11u, 0x11u, 0x11u, 0x11u, 0x0Eu}, /* O */
-        {0x1Eu, 0x11u, 0x11u, 0x1Eu, 0x10u, 0x10u, 0x10u}, /* P */
-        {0x0Eu, 0x11u, 0x11u, 0x11u, 0x15u, 0x12u, 0x0Du}, /* Q */
-        {0x1Eu, 0x11u, 0x11u, 0x1Eu, 0x14u, 0x12u, 0x11u}, /* R */
-        {0x0Fu, 0x10u, 0x10u, 0x0Eu, 0x01u, 0x01u, 0x1Eu}, /* S */
-        {0x1Fu, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x04u}, /* T */
-        {0x11u, 0x11u, 0x11u, 0x11u, 0x11u, 0x11u, 0x0Eu}, /* U */
-        {0x11u, 0x11u, 0x11u, 0x11u, 0x11u, 0x0Au, 0x04u}, /* V */
-        {0x11u, 0x11u, 0x11u, 0x15u, 0x15u, 0x1Bu, 0x11u}, /* W */
-        {0x11u, 0x11u, 0x0Au, 0x04u, 0x0Au, 0x11u, 0x11u}, /* X */
-        {0x11u, 0x11u, 0x0Au, 0x04u, 0x04u, 0x04u, 0x04u}, /* Y */
-        {0x1Fu, 0x01u, 0x02u, 0x04u, 0x08u, 0x10u, 0x1Fu}  /* Z */
-    };
-    const uint8_t *src = (const uint8_t *)0;
-    uint8_t custom[7] = {0u, 0u, 0u, 0u, 0u, 0u, 0u};
-
-    if (ch >= '0' && ch <= '9') {
-        src = kDigits[(unsigned)(ch - '0')];
-    } else if (ch >= 'A' && ch <= 'Z') {
-        src = kUpper[(unsigned)(ch - 'A')];
-    } else if (ch >= 'a' && ch <= 'z') {
-        src = kUpper[(unsigned)(ch - 'a')];
-    } else {
-        static const char kSymCh[9] = { '%', '+', '-', '.', '!', '^', '~', '*', ':' };
-        static const uint8_t kSymRows[9][7] = {
-            {0x19u, 0x19u, 0x02u, 0x04u, 0x08u, 0x13u, 0x13u}, /* % */
-            {0x00u, 0x04u, 0x04u, 0x1Fu, 0x04u, 0x04u, 0x00u}, /* + */
-            {0x00u, 0x00u, 0x00u, 0x1Fu, 0x00u, 0x00u, 0x00u}, /* - */
-            {0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x0Cu, 0x0Cu}, /* . */
-            {0x04u, 0x04u, 0x04u, 0x04u, 0x04u, 0x00u, 0x04u}, /* ! */
-            {0x06u, 0x09u, 0x09u, 0x06u, 0x00u, 0x00u, 0x00u}, /* ^ deg */
-            {0x04u, 0x04u, 0x0Au, 0x0Au, 0x11u, 0x11u, 0x1Fu}, /* ~ delta */
-            {0x06u, 0x0Cu, 0x1Eu, 0x0Fu, 0x06u, 0x0Cu, 0x18u}, /* * bolt */
-            {0x00u, 0x04u, 0x04u, 0x00u, 0x04u, 0x04u, 0x00u}, /* : */
-        };
-        src = custom;
-        for (uint32_t k = 0u; k < 9u; k++) {
-            if (ch == kSymCh[k]) { src = kSymRows[k]; break; }
-        }
-    }
-
-    for (uint32_t i = 0u; i < 7u; i++) {
-        rows[i] = src[i];
-    }
-}
-
-/* =========================================================================
  * Bounded ABGR8888 Drawing Primitives
  * ========================================================================= */
 typedef struct {
@@ -223,37 +140,9 @@ static __attribute__((noinline)) void hud_draw_pill(HudDrawCtx *ctx, int32_t x, 
     hud_put_px(ctx, x + w - 2, y + h - 2, border);
 }
 
-/* Draw string with 1px dark drop shadow at integer scale (1 or 2) */
-static __attribute__((noinline)) int32_t hud_draw_text(HudDrawCtx *ctx, int32_t x, int32_t y,
-                             const char *s, uint32_t col, int32_t scale, uint8_t shadow) {
-    if (!s || scale < 1) return 0;
-    int32_t cx = x;
-    while (*s) {
-        uint8_t rows[7];
-        hud_glyph_rows(*s, rows);
-        if (shadow) {
-            for (int32_t r = 0; r < 7; r++) {
-                uint8_t bits = rows[r];
-                for (int32_t c = 0; c < 5; c++) {
-                    if (bits & (uint8_t)(1u << (4 - c))) {
-                        hud_fill_rect(ctx, cx + c * scale + 1, y + r * scale + 1,
-                                      scale, scale, COL_OUTLINE_DARK);
-                    }
-                }
-            }
-        }
-        for (int32_t r = 0; r < 7; r++) {
-            uint8_t bits = rows[r];
-            for (int32_t c = 0; c < 5; c++) {
-                if (bits & (uint8_t)(1u << (4 - c))) {
-                    hud_fill_rect(ctx, cx + c * scale, y + r * scale, scale, scale, col);
-                }
-            }
-        }
-        cx += 6 * scale;
-        s++;
-    }
-    return cx - x;
+static void hud_draw_text(HudDrawCtx *ctx, int32_t x, int32_t y, const char *s, uint32_t col, int32_t dot, uint8_t shadow) {
+    const ProOverlay o = { ctx->cv->fb, (int)ctx->cv->stride_px, (int)ctx->cv->width, (int)ctx->cv->height };
+    ctx->px_written += pro_overlay_text(&o, x, y, s, dot, col, shadow ? COL_OUTLINE_DARK : 0u);
 }
 
 /* Bresenham 2px-thick line with dark outline halo (clipped strictly to *clip rect) */
@@ -482,10 +371,11 @@ void pro_telem_read_fw_power_thermal(ProPowerThermalSample *out,
     }
     out->dc_coupler = (out->vbat_adc >= ac_thr) ? 1u : 0u;
 
-    uint32_t warn_ptr = *(const volatile uint32_t *)PRO_FW_THERM_WARN_PTR_ADDR;
-    if (warn_ptr >= 0x01000000u && warn_ptr < 0x05000000u) {
-        out->pwb_hw_warn = *(const volatile uint8_t *)(warn_ptr + 0x6A7u);
-        uint8_t bw = *(const volatile uint8_t *)(warn_ptr + 0x6B1u);
+    /* Display only. No writes to stock state. Do not dereference a
+     * different UI layout or turn a missing board temperature into °C. */
+    if (*(const volatile uint32_t *)PRO_FW_TELEM_UI_PTR_ADDR == PRO_FW_TELEM_UI_BASE) {
+        out->pwb_hw_warn = *(const volatile uint8_t *)PRO_FW_PWB_EVENT_ADDR;
+        uint8_t bw = *(const volatile uint8_t *)PRO_FW_BAT_EVENT_ADDR;
         if (bw > out->bat_hw_warn) out->bat_hw_warn = bw;
     } else {
         out->pwb_hw_warn = 0u;
@@ -657,10 +547,11 @@ static uint32_t hud_therm_color(uint8_t sev) {
     return COL_WHITE;
 }
 
-static __attribute__((noinline)) void fmt_temp_label(char *buf, char c0, char c1, char c2,
+static __attribute__((noinline)) void fmt_temp_label(char *buf, const char *name,
                                                      uint8_t valid, int16_t temp_c, uint8_t sev) {
     char *p = buf;
-    *p++ = c0; *p++ = c1; *p++ = c2; *p++ = ' ';
+    while (*name) *p++ = *name++;
+    *p++ = ' ';
     if (valid) {
         int32_t t = hud_clamp32((int32_t)temp_c, -40, 125);
         if (t < 0) { *p++ = '-'; t = -t; }
@@ -681,20 +572,17 @@ static void hud_render_thermal_zone(HudDrawCtx *ctx, const ProPowerThermalSample
     const int32_t zw = (int32_t)zr->w;
     const int32_t zh = (int32_t)zr->h;
 
-    uint8_t max_sev = (pwb_sev > bat_sev) ? pwb_sev : bat_sev;
-    uint32_t border_col = (max_sev == PRO_THERM_NORMAL) ? COL_PILL_BORDER : hud_therm_color(max_sev);
-
-    hud_draw_pill(ctx, zx, zy, zw, zh, COL_PILL_BG, border_col);
-    /* Clean center divider separating PWB (left 87px) & BAT (right 87px) */
-    hud_fill_rect(ctx, zx + 87, zy + 5, 1, zh - 10, COL_PILL_BORDER);
-
-    char pwb_buf[14], bat_buf[14];
-    fmt_temp_label(pwb_buf, 'P', 'W', 'B', pwr ? pwr->pwb_temp_valid : 0u, pwr ? pwr->pwb_temp_c : 0, pwb_sev);
-    fmt_temp_label(bat_buf, 'B', 'A', 'T', pwr ? pwr->bat_temp_valid : 0u, pwr ? pwr->bat_temp_c : 0, bat_sev);
-
-    /* Compact 1x crisp Fuji labels vertically centered inside 32px pill */
-    hud_draw_text(ctx, zx + 7,  zy + 12, pwb_buf, hud_therm_color(pwb_sev), 1, 1u);
-    hud_draw_text(ctx, zx + 94, zy + 12, bat_buf, hud_therm_color(bat_sev), 1, 1u);
+    /* One line in 14 px letters: the battery, the body while its warning is the higher one, or both. Stock gives
+     * no body temperature here, only its warning, so that is what the line says. */
+    const uint8_t body = pwb_sev > bat_sev, sev = body ? pwb_sev : bat_sev;
+    char buf[16];
+    const char *line = buf;
+    if (sev != PRO_THERM_NORMAL && pwb_sev == bat_sev) line = sev >= PRO_THERM_LIMIT ? "BODY+BAT HOT" : "BODY+BAT WARM";
+    else if (body && !(pwr && pwr->pwb_temp_valid)) line = sev >= PRO_THERM_LIMIT ? "BODY HOT!" : "BODY WARM";
+    else if (body) fmt_temp_label(buf, "BODY", 1u, pwr->pwb_temp_c, sev);
+    else fmt_temp_label(buf, "BAT", pwr ? pwr->bat_temp_valid : 0u, pwr ? pwr->bat_temp_c : 0, sev);
+    hud_draw_pill(ctx, zx, zy, zw, zh, COL_PILL_BG, sev == PRO_THERM_NORMAL ? COL_PILL_BORDER : hud_therm_color(sev));
+    hud_draw_text(ctx, zx + (zw - pro_text_width(line, 2)) / 2, zy + (zh - 14) / 2, line, hud_therm_color(sev), 2, 1u);
 }
 
 /* =========================================================================
@@ -759,8 +647,8 @@ static __attribute__((noinline)) void hud_render_roll_pitch_level(HudDrawCtx *ct
     hud_draw_line_clipped(ctx, p_left_x - 14, py_pip, p_left_x - 2, py_pip, pitch_col, 2, 1u, zr);
     hud_draw_line_clipped(ctx, p_right_x + 2, py_pip, p_right_x + 14, py_pip, pitch_col, 2, 1u, zr);
 
-    /* 4. Compact Numeric Roll & Pitch Pill below AF Box (cx-90..cx+90, cy+72..cy+96) */
-    hud_draw_pill(ctx, cx - 90, cy + 72, 180, 24, COL_PILL_BG,
+    /* 4. Roll and pitch in 14 px letters below the AF box */
+    hud_draw_pill(ctx, cx - 116, cy + 72, 232, 24, COL_PILL_BG,
                   (r_lock && p_lock) ? COL_GREEN_LOCK : COL_PILL_BORDER);
 
     char rbuf[16];
@@ -771,8 +659,8 @@ static __attribute__((noinline)) void hud_render_roll_pitch_level(HudDrawCtx *ct
     pbuf[0] = 'P'; pbuf[1] = ' ';
     fmt_signed_deg10(&pbuf[2], pitch_cdeg / 10, 1u);
 
-    hud_draw_text(ctx, cx - 78, cy + 80, rbuf, roll_col,  1, 1u);
-    hud_draw_text(ctx, cx + 6,  cy + 80, pbuf, pitch_col, 1, 1u);
+    hud_draw_text(ctx, cx - 106, cy + 77, rbuf, roll_col,  2, 1u);
+    hud_draw_text(ctx, cx + 8,  cy + 77, pbuf, pitch_col, 2, 1u);
 }
 
 /* =========================================================================

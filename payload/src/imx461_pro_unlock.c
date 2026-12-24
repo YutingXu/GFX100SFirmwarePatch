@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S 2.13 Freestanding ARMv7 Hardware Unlocker (Post-Audit Hardened v3):
  *   1. IMX461 Unexposed Sensor Mode Selector (Slot 2: 12-bit 102MP @ 8.70 fps,
@@ -153,10 +154,6 @@ void __aeabi_memset8(void *d, u32 n, int c) __attribute__((alias("__aeabi_memset
 #define MOVDC0_BASE              0xFFF72000u /* Live-view YyCbCr422 DMA (+0xc0/+0xc4 34-bit PA) */
 #define LCDC1_BASE               0xFFFA9000u /* EVF (1280x960 OLED) + Rear LCD */
 
-/* Safe upper-SDRAM window BELOW stock 2.13 PA 0x1_6b00_0000 (still/movie) & 0x1_b000_0000 (JPEG) */
-#define GFX100S_UPPER_SDRAM_BASE 0x100000000ULL
-#define GFX100S_UPPER_SDRAM_MAX  0x160000000ULL /* 1.5 GiB safe ceiling avoiding 0x1_6b00_0000! */
-
 /* LCDC1 register offsets (verified in crates/framebuffer-xp4/src/lib.rs & 0x012693f0) */
 #define LCDC_RESET               0x000u      /* Soft-reset (do NOT write layer bits here!) */
 #define LCDC_OUT_EN              0x004u      /* Output enable */
@@ -181,29 +178,6 @@ void __aeabi_memset8(void *d, u32 n, int c) __attribute__((alias("__aeabi_memset
 #define LCDC_VID_CROP            0x180u      /* Must be 0 per XP4 LCDC decoder */
 #define LCDC_VID_PHASE           0x184u      /* Must be 0 per XP4 LCDC decoder */
 
-typedef struct {
-    u8  slot;
-    u8  bit_depth;
-    u16 h_width;
-    u16 v_lines;
-    u16 readout_us_div100; /* readout time in 0.1 ms units */
-    u32 milli_fps;         /* e.g. 8699 = 8.699 fps */
-    u32 raw_frame_bytes;   /* exact packed RAW frame footprint in SDRAM */
-    u32 reg01_expected;    /* IMX461 reg 0x00001 verification code */
-} Imx461ModeSpec;
-
-static const Imx461ModeSpec kProSpecs[] = {
-    {  0, 16, 11760, 8842, 3644,   2744, 207963840u, 0x00u },
-    {  1, 14, 11760, 8842, 1671,   5984, 181968360u, 0x40u },
-    {  2, 12, 11760, 8842, 1150,   8699, 155972880u, 0x80u },
-    {  3, 12, 11760, 6364,  841,  11885, 112260960u, 0x80u }, /* 74.8MP 1.85:1 crop */
-    {  4, 10, 11760, 8750,  998,  10021, 128625000u, 0xA0u },
-    {  8, 10,  3920, 2912,  331,  30220,  14268800u, 0xAAu },
-    {  9, 10, 11760,  970,  117,  85714,  14259000u, 0xAFu },
-    { 18, 10,  3920,  582,   71, 140102,   2851800u, 0xB6u },
-    { 21, 10,  3920,  324,   42, 240240,   1587600u, 0xB8u },
-};
-
 u32 gfx_pro_verify_imx461_slot(u32 slot_table_base, u32 slot, u32 expected_reg01) {
     if (slot_table_base == 0u || (slot_table_base & 3u) != 0u || slot >= 25u) return 0u;
     const u32 *pairs = (const u32 *)(slot_table_base + slot * IMX461_SLOT_STRIDE);
@@ -217,62 +191,8 @@ u32 gfx_pro_verify_imx461_slot(u32 slot_table_base, u32 slot, u32 expected_reg01
     return 0u;
 }
 
-typedef struct {
-    u64 base_pa;          /* 34-bit physical base, e.g. 0x100000000ULL */
-    u64 pool_bytes;       /* strictly clamped so base_pa + pool_bytes <= 0x1_6000_0000 */
-    u32 frame_bytes;      /* 4096-aligned frame stride */
-    u32 capacity;         /* total ring slots (>= 2; usable valid frames <= capacity - 1) */
-    u32 write_idx;        /* slot currently being written by active SLVS-EC DMA */
-    u32 count;            /* completed readable frames in ring (<= capacity - 1!) */
-    u32 pre_frames;       /* how many pre-S2 frames to keep on shutter press */
-    u32 mode_slot;        /* IMX461 slot (2, 3, 4, or 8) */
-    u32 zero_blackout;    /* 1 = keep LCDC1 Video unblanked + stream preview */
-} PreShotRing;
-
-u32 gfx_pro_preshot_init(PreShotRing *ring, u32 mode_slot, u64 pool_pa, u64 pool_bytes) {
-    if (ring == (PreShotRing *)0) return 0u;
-    /* Hard physical memory ceiling avoiding stock 0x1_6b00_0000 & 0x1_b000_0000! */
-    if (pool_pa < GFX100S_UPPER_SDRAM_BASE || pool_pa >= GFX100S_UPPER_SDRAM_MAX) return 0u;
-    if ((pool_pa & 3ULL) != 0ULL) return 0u;
-    u64 max_allowed = GFX100S_UPPER_SDRAM_MAX - pool_pa;
-    if (pool_bytes > max_allowed) pool_bytes = max_allowed;
-
-    u32 fbytes = 0;
-    for (u32 i = 0; i < (u32)(sizeof(kProSpecs) / sizeof(kProSpecs[0])); i++) {
-        if (kProSpecs[i].slot == mode_slot) {
-            fbytes = (kProSpecs[i].raw_frame_bytes + 4095u) & ~4095u;
-            break;
-        }
-    }
-    if (fbytes == 0u || pool_bytes < (u64)fbytes * 2ULL) return 0u;
-
-    ring->base_pa = pool_pa;
-    ring->pool_bytes = pool_bytes;
-    ring->frame_bytes = fbytes;
-    /* O(1) HW Cortex-A7 `udiv` using 4096-byte page units (exact since fbytes is 4K-aligned). */
-    u32 cap = (u32)(pool_bytes >> 12) / (fbytes >> 12);
-    if (cap > 1024u) cap = 1024u;
-    if (cap < 2u) return 0u;
-
-    ring->capacity = cap;
-    ring->write_idx = 0;
-    ring->count = 0;
-    u32 usable = cap - 1u; /* Reserve 1 active DMA write slot so readers never tear! */
-    ring->pre_frames = (usable > 20u) ? 20u : (usable / 2u);
-    ring->mode_slot = mode_slot;
-    ring->zero_blackout = 1u;
-    return usable;
-}
-
-u64 gfx_pro_preshot_push_irq(PreShotRing *ring) {
-    if (ring == (PreShotRing *)0 || ring->capacity < 2u) return 0ULL;
-    u32 idx = ring->write_idx;
-    u32 next_idx = (idx + 1u >= ring->capacity) ? 0u : (idx + 1u);
-    ring->write_idx = next_idx;
-    if (ring->count < ring->capacity - 1u) ring->count++;
-    __asm__ volatile("dsb sy" ::: "memory");
-    return ring->base_pa + (u64)next_idx * (u64)ring->frame_bytes;
-}
+#define PRO_PRECAPTURE_RING_IMPL
+#include "pro_precapture.h"
 
 /* Compute valid 15-bit XP4 Q12 scale satisfying `(((dst - 1) * d) >> 12) < src` & `d <= 0x7FFF` (O(1)!) */
 static u32 safe_xp4_q12_scale(u32 src, u32 dst) {

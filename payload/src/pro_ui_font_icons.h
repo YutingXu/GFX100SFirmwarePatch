@@ -1,15 +1,12 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S 2.13 Native UI Typography, Custom 4-Bit AA DRIVE Icons & Orthogonal Theme Hooks
  *
  * Strictly disjoint, freestanding ARMv7 C module (no VFP/NEON, 0 D16..D31 leaks, <256 B stack).
  * Provides:
- *   1. 2-Hook Stock-Proportional Latin Font Engine (`0x03fcbd94` + `0x03fcbdfc`):
- *      - Pro strings inside `0x00860000..0x0089FFFF` render verbatim in stock proportional
- *        `FONT_LATIN.FDL` (`0x0020..0x007E`), while all stock strings retain exact PUA
- *        tabular-monospace mapping (`0xE120..0xE17E`).
- *      - Coordinates across the stock UTF-16 scratch ring (`0x03a2d9a8`, stride 130 B, offset +2)
- *        via `g_pro_ring_prop_mask`.
- *   2. Custom 4-Bit Anti-Aliased Monochrome Icon Engine (`0xFF001000..0xFF001010`):
+ *   1. Stock ASCII glyph mapping (0x03FCBD94 and 0x03FCBDFC).
+ *      Identical low-byte PUA mapping for stock and custom menu strings.
+ *   2. Custom 4-Bit Anti-Aliased Monochrome Icon Engine:
  *      - 4 drop-in leaf accessors (`0x03fd1990`, `0x03fd19ec`, `0x03fd1a48`, `0x03fd1aa4`) +
  *        direct ABGR8888 rasterizer hook (`0x03fd0924`) reading live FG RGBA from
  *        `OsdDrawReq[0x46..0x49]` and rasterizing into `0x05608000` (clamped <= 128x128).
@@ -26,6 +23,7 @@
 #define GFX100S_PRO_UI_FONT_ICONS_H
 
 #include "pro_config.h"
+#include "pro_ui_style.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -56,10 +54,7 @@ extern "C" {
 #define GFX_UI_U16_MAX_LEN          512u
 #define GFX_UI_PUA_OFFSET           7936u       /* 0x1F00: (u16)(ch - 7936) => 0xE100..0xE1FF */
 
-/* Stock icon lookup range checks & leaf getters */
-#define GFX_ICON_RANGE_PATCH_1_ADDR 0x03FCCBDCu /* movw r3, #0x0f84 -> #0x101f */
-#define GFX_ICON_RANGE_PATCH_2_ADDR 0x03FCCC64u /* movw r3, #0x0f84 -> #0x101f */
-#define GFX_ICON_RANGE_PATCH_INSN   0xE301301Fu /* movw r3, #0x101f */
+/* Stock icon leaf getters */
 #define GFX_HOOK_ICON_WIDTH_ADDR    0x03FD1990u
 #define GFX_HOOK_ICON_HEIGHT_ADDR   0x03FD19ECu
 #define GFX_HOOK_ICON_KIND_ADDR     0x03FD1A48u
@@ -91,17 +86,27 @@ extern "C" {
 #define GFX_STOCK_THEME_PAL_ENTRIES 79u
 
 /* ============================================================================
- * 2. Custom Monochrome AA Icon IDs (0xFF000CD9..0xFF000CEE — 22 unused stock slots)
- *    - 0xFF000CD9..0xFF000CE9 (17): 36x36 DRIVE / LIVE ND / LIVE GND / PIXEL SHIFT
- *    - 0xFF000CEA..0xFF000CEE ( 5): 150x42 Film Sim Pro & DR800 right-rail badges
+ * 2. Original 30 aliases, then a contiguous extension above the last stock ID.
+ * Only the aliases have entries in the physical resource table.
  * ============================================================================ */
-
 #define PRO_ICON_ID_BASE            0xFF000CD9u
 #define PRO_ICON_DRIVE_COUNT        17u
-#define PRO_ICON_BADGE_COUNT        5u
-#define PRO_ICON_COUNT              (PRO_ICON_DRIVE_COUNT + PRO_ICON_BADGE_COUNT)
-#define PRO_ICON_ID_MAX             (PRO_ICON_ID_BASE + PRO_ICON_COUNT - 1u)
-#define PRO_ICON_ID_RANGE_MAX       0xFF000CEFu
+#define PRO_ICON_DRAWN_COUNT        (PRO_ICON_DRIVE_COUNT + 4u)   /* and STAR TRAILS */
+#define PRO_ALIAS_COUNT             30u
+#define PRO_Q_FILM                  0xFF000F85u
+#define PRO_Q_PIXEL                 (PRO_Q_FILM + 4u)
+#define PRO_Q_FPS                   (PRO_Q_PIXEL + 2u)
+#define PRO_Q_BR                    (PRO_Q_FPS + 2u)
+#define PRO_FS_SMALL                (PRO_Q_BR + 5u)
+#define PRO_RAIL_PIXEL              (PRO_FS_SMALL + 4u)
+#define PRO_RAIL_FPS                (PRO_RAIL_PIXEL + 2u)
+#define PRO_FPS_SMALL               (PRO_RAIL_FPS + 2u)
+#define PRO_FILM_RAIL               (PRO_FPS_SMALL + 2u)  /* NATURAL, NATURAL REPRO */
+#define PRO_FILM_SMALL              (PRO_FILM_RAIL + 2u)
+#define PRO_FILM_TILE               (PRO_FILM_SMALL + 2u)
+#define PRO_ICON_TRAILS_2           (PRO_FILM_TILE + 2u)  /* STAR TRAILS of 2, 4, 8 and 16 photos, 36x36 */
+#define PRO_ICON_ID_MAX             (PRO_ICON_TRAILS_2 + 3u)
+#define PRO_ICON_COUNT              (PRO_ALIAS_COUNT + (PRO_ICON_ID_MAX - PRO_Q_FILM + 1u))
 #define PRO_ICON_DEFAULT_DIM        36u
 #define PRO_ICON_BADGE_W            150u
 #define PRO_ICON_BADGE_H            42u
@@ -115,7 +120,7 @@ enum {
     PRO_ICON_DRIVE_GND   = PRO_ICON_ID_BASE + 1u,  /* Optical filter frame + top-to-bottom fade + bold GND */
 
     /* LIVE ND child column icons (7, 36x36) */
-    PRO_ICON_ND_OFF      = PRO_ICON_ID_BASE + 2u,  /* ND filter frame + OFF */
+    PRO_ICON_DRIVE_TRAILS = PRO_ICON_ID_BASE + 2u, /* arcs around a star, main column */
     PRO_ICON_ND_2        = PRO_ICON_ID_BASE + 3u,  /* ND2 (1 EV) */
     PRO_ICON_ND_4        = PRO_ICON_ID_BASE + 4u,  /* ND4 (2 EV) */
     PRO_ICON_ND_8        = PRO_ICON_ID_BASE + 5u,  /* ND8 (3 EV) */
@@ -124,20 +129,22 @@ enum {
     PRO_ICON_ND_128      = PRO_ICON_ID_BASE + 8u,  /* ND64 (6 EV; enum kept ABI-stable) */
 
     /* LIVE GND child column icons (6, 36x36) */
-    PRO_ICON_GND_OFF     = PRO_ICON_ID_BASE + 9u,  /* GND filter frame + OFF */
+    PRO_ICON_DRIVE_HDR   = PRO_ICON_ID_BASE + 9u,  /* two frames + HDR, main column */
     PRO_ICON_GND_2S      = PRO_ICON_ID_BASE + 10u, /* GND2 Soft (smooth fade + 2 + S badge) */
     PRO_ICON_GND_4S      = PRO_ICON_ID_BASE + 11u, /* GND4 Soft (smooth fade + 4 + S badge) */
     PRO_ICON_GND_8S      = PRO_ICON_ID_BASE + 12u, /* GND8 Soft (smooth fade + 8 + S badge) */
     PRO_ICON_GND_4H      = PRO_ICON_ID_BASE + 13u, /* GND4 Hard (crisp horizon bar + 4 + H badge) */
     PRO_ICON_GND_8H      = PRO_ICON_ID_BASE + 14u, /* GND8 Hard (crisp horizon bar + 8 + H badge) */
 
-    /* Pro PIXEL SHIFT child column icons (2, 36x36) */
-    PRO_ICON_PS4         = PRO_ICON_ID_BASE + 15u, /* 2x2 shifted pixel grid + PS4 */
-    PRO_ICON_PS_BKT      = PRO_ICON_ID_BASE + 16u, /* 2x2 shifted pixel grid + PS+B */
+    /* Pro DRIVE DGO icons (2, 36x36) */
+    PRO_ICON_DGO         = PRO_ICON_ID_BASE + 15u,
+    PRO_ICON_DGO_ES      = PRO_ICON_ID_BASE + 16u,
+    PRO_ICON_PS4         = PRO_ICON_DGO,     /* legacy ID */
+    PRO_ICON_PS_BKT      = PRO_ICON_DGO_ES,  /* legacy ID */
 
     /* Film Sim Pro & DR800 right-rail badges (5, 150x42 — match stock 0xFF000A5E..0xA6B) */
-    PRO_ICON_FS_REALA    = PRO_ICON_ID_BASE + 17u, /* 0xFF000CEA: OPEN REAL */
-    PRO_ICON_FS_FORTE    = PRO_ICON_ID_BASE + 18u, /* 0xFF000CEB: CHROMA PRO */
+    PRO_ICON_FS_REALA    = PRO_ICON_ID_BASE + 17u, /* 0xFF000CEA: REALA ACE */
+    PRO_ICON_FS_FORTE    = PRO_ICON_ID_BASE + 18u, /* 0xFF000CEB: FORTE CHROME */
     PRO_ICON_FS_NOSTP    = PRO_ICON_ID_BASE + 19u, /* 0xFF000CEC: WARM NEG+ */
     PRO_ICON_FS_CUBE     = PRO_ICON_ID_BASE + 20u, /* 0xFF000CED: USER .CUBE LUT */
     PRO_ICON_DR800       = PRO_ICON_ID_BASE + 21u  /* 0xFF000CEE: DR800 */
@@ -161,16 +168,18 @@ typedef struct {
  * 3. Shared State & Public API
  * ============================================================================ */
 
-extern volatile u32 g_pro_ring_prop_mask;
+extern volatile u32 g_pro_ring_prop_mask; /* Reserved A/B state. No longer consulted. */
 extern ProUiThemeState g_pro_ui_theme;
 
-/* --- 2-Hook Stock-Proportional Font Engine --- */
+/* --- Stock glyph conversion helpers --- */
 u32 gfx_pro_hook_ascii_to_u16(const char *src, u16 *dst);
 u32 gfx_pro_hook_u16_copy(const u16 *src, u16 *dst);
 
 /* --- Custom 4-Bit AA Monochrome Icon Engine --- */
 u32         gfx_pro_hook_measure_text(const char *msg_or_ptr, u16 out_wh[2]);
 void        gfx_pro_tramp_measure_text(void);
+void        gfx_pro_hook_text_scale(const char *s, u32 base, u16 *x, u16 *y);
+void        gfx_pro_tramp_text_scale(void);
 u32         gfx_pro_hook_icon_width(u32 icon_id);
 u32         gfx_pro_hook_icon_height(u32 icon_id);
 u32         gfx_pro_hook_icon_kind(u32 icon_id);
@@ -179,14 +188,14 @@ const void *gfx_pro_hook_icon_desc(u32 icon_id);
 /*
  * Pure rasterizer: renders custom icon_id into XP4 ABGR8888 straight-alpha buffer `dst`
  * (`byte0=A, byte1=B, byte2=G, byte3=R`) with live foreground color `(fg_r, fg_g, fg_b, fg_a)`.
- * Dimensions are clamped to `1..PRO_ICON_MAX_DIM` (128). Returns 1 if rendered, 0 if invalid.
+ * Dimensions are bounded by 160x128 for badges and 128x128 for DRIVE. Returns 1 if rendered, 0 if invalid.
  */
 u32 gfx_pro_raster_icon_abgr(u32 icon_id, u32 *dst, u32 w, u32 h,
                              u8 fg_r, u8 fg_g, u8 fg_b, u8 fg_a);
 
 /*
  * Direct C handler for `0x03fd0924`: inspects `OsdDrawReq *req`; if it targets a custom
- * `0xFF001000..0xFF001010` icon, rasterizes it into `scratch_abgr_buf` (`0x05608000` on HW)
+ * icon, rasterizes it into `scratch_abgr_buf` (`0x05608000` on HW)
  * using live FG RGBA from `[req+0x46..0x49]` and returns `scratch_abgr_buf`.
  * Otherwise returns `*(void**)(req + 0x0C)` untouched.
  */

@@ -1,5 +1,5 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "pro_shutter_lag_accel.h"
-#include "pro_ab_slots.h"
 
 #ifdef __arm__
 #define PRO_SHUTTER_NO_NEON __attribute__((target("no-neon,no-d32")))
@@ -77,9 +77,9 @@ uint32_t gfx_pro_rail_on_s1_press(GfxProShutterRailState *st,
                                   const GfxProRailOps *ops,
                                   uint32_t shutter_mode) {
     uint32_t now;
-    uint32_t ret;
     uint32_t locked;
-    if (!st || !ops || !ops->gpio_write || !ops->now_us) {
+    if (!st || !ops || !ops->gpio_write || !ops->now_us ||
+        (shutter_mode != GFX_PRO_SHUTTER_MS && shutter_mode != GFX_PRO_SHUTTER_EFCS)) {
         return 0u;
     }
     locked = rail_lock_acquire(st);
@@ -87,12 +87,6 @@ uint32_t gfx_pro_rail_on_s1_press(GfxProShutterRailState *st,
         return 0u;
     }
     __atomic_store_n(&st->s1_held, 1u, __ATOMIC_RELEASE);
-    /* Electronic shutter never uses the focal-plane solenoid rail. */
-    if (shutter_mode == GFX_PRO_SHUTTER_ES) {
-        ret = __atomic_load_n(&st->energized, __ATOMIC_ACQUIRE);
-        rail_lock_release(st);
-        return ret;
-    }
     if (__atomic_load_n(&st->energized, __ATOMIC_ACQUIRE) == 0u) {
         ops->gpio_write(GFX_PRO_SHUTTER_RAIL_GPIO, 1u, ops->ctx);
         /* Sample rising-edge timestamp AFTER gpio_write completes so settle >= 5000 us. */
@@ -151,11 +145,9 @@ uint32_t gfx_pro_rail_tick(GfxProShutterRailState *st,
 }
 
 PRO_SHUTTER_NO_NEON
-static uint32_t rail_ensure_ready_ex(GfxProShutterRailState *st,
-                                     const GfxProRailOps *ops,
-                                     uint32_t shutter_mode,
-                                     uint32_t pre_asserted,
-                                     uint32_t cached_now_us) {
+uint32_t gfx_pro_rail_ensure_ready(GfxProShutterRailState *st,
+                                   const GfxProRailOps *ops,
+                                   uint32_t shutter_mode) {
     uint32_t now;
     uint32_t elapsed;
     uint32_t rem;
@@ -167,7 +159,7 @@ static uint32_t rail_ensure_ready_ex(GfxProShutterRailState *st,
     if (!st || !ops || !ops->gpio_write || !ops->usleep_us || !ops->now_us) {
         return 0u;
     }
-    if (shutter_mode == GFX_PRO_SHUTTER_ES) {
+    if (shutter_mode != GFX_PRO_SHUTTER_MS && shutter_mode != GFX_PRO_SHUTTER_EFCS) {
         return 0u;
     }
 
@@ -175,20 +167,16 @@ static uint32_t rail_ensure_ready_ex(GfxProShutterRailState *st,
     if (!locked) {
         /* Contended lock: conservatively ensure GPIO 44 HIGH + full 5000 us settle
          * without clobbering the lock holder's energized/timestamp fields. */
-        if (!pre_asserted) {
-            ops->gpio_write(GFX_PRO_SHUTTER_RAIL_GPIO, 1u, ops->ctx);
-        }
+        ops->gpio_write(GFX_PRO_SHUTTER_RAIL_GPIO, 1u, ops->ctx);
         ops->usleep_us(GFX_PRO_SHUTTER_RAIL_SETTLE_US, ops->ctx);
         __atomic_fetch_add(&st->cold_sleep_count, 1u, __ATOMIC_RELAXED);
         return GFX_PRO_SHUTTER_RAIL_SETTLE_US;
     }
     was_energized = __atomic_load_n(&st->energized, __ATOMIC_ACQUIRE);
     if (!was_energized) {
-        if (!pre_asserted) {
-            ops->gpio_write(GFX_PRO_SHUTTER_RAIL_GPIO, 1u, ops->ctx);
-        }
+        ops->gpio_write(GFX_PRO_SHUTTER_RAIL_GPIO, 1u, ops->ctx);
         /* Sample rising-edge timestamp AFTER gpio_write completes so settle >= 5000 us. */
-        now = cached_now_us ? cached_now_us : ops->now_us(ops->ctx);
+        now = ops->now_us(ops->ctx);
         __atomic_store_n(&st->energize_ts_us, now, __ATOMIC_RELAXED);
         __atomic_store_n(&st->release_ts_us, now, __ATOMIC_RELAXED);
         __atomic_store_n(&st->energized, 1u, __ATOMIC_RELEASE);
@@ -197,7 +185,7 @@ static uint32_t rail_ensure_ready_ex(GfxProShutterRailState *st,
         __atomic_fetch_add(&st->cold_sleep_count, 1u, __ATOMIC_RELAXED);
         return GFX_PRO_SHUTTER_RAIL_SETTLE_US;
     }
-    now = cached_now_us ? cached_now_us : ops->now_us(ops->ctx);
+    now = ops->now_us(ops->ctx);
     en_ts = __atomic_load_n(&st->energize_ts_us, __ATOMIC_ACQUIRE);
     s1_held = __atomic_load_n(&st->s1_held, __ATOMIC_ACQUIRE);
 
@@ -206,9 +194,7 @@ static uint32_t rail_ensure_ready_ex(GfxProShutterRailState *st,
     if (s1_held == 0u && elapsed >= GFX_PRO_SHUTTER_RAIL_TTL_US) {
         /* Stale latch (>2 s idle without S1 held): re-timestamp and run full 5 ms settle
          * so another sleep/lens power-off path can never cause us to skip settling. */
-        if (!pre_asserted) {
-            ops->gpio_write(GFX_PRO_SHUTTER_RAIL_GPIO, 1u, ops->ctx);
-        }
+        ops->gpio_write(GFX_PRO_SHUTTER_RAIL_GPIO, 1u, ops->ctx);
         __atomic_store_n(&st->energize_ts_us, now, __ATOMIC_RELAXED);
         __atomic_store_n(&st->release_ts_us, now, __ATOMIC_RELAXED);
         rail_lock_release(st);
@@ -229,13 +215,6 @@ static uint32_t rail_ensure_ready_ex(GfxProShutterRailState *st,
     __atomic_fetch_add(&st->partial_sleep_count, 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&st->total_us_saved, elapsed, __ATOMIC_RELAXED);
     return rem;
-}
-
-PRO_SHUTTER_NO_NEON
-uint32_t gfx_pro_rail_ensure_ready(GfxProShutterRailState *st,
-                                   const GfxProRailOps *ops,
-                                   uint32_t shutter_mode) {
-    return rail_ensure_ready_ex(st, ops, shutter_mode, 0u, 0u);
 }
 
 PRO_SHUTTER_NO_NEON
@@ -318,7 +297,7 @@ uint32_t gfx_pro_s2_begin_overlap(GfxProS2Coordinator *coord,
     uint32_t vd_needed;
     uint32_t now;
 
-    if (!coord || !s2_ops || !s2_ops->now_us || !cfg) {
+    if (!coord || !s2_ops || !s2_ops->now_us || !cfg || cfg->shutter_mode > GFX_PRO_SHUTTER_ES) {
         return GFX_PRO_S2_ERR_INVALID;
     }
     /* Reject double-launch while an active shot owns the coordinator. */
@@ -780,94 +759,3 @@ uint32_t gfx_pro_spi4_send_filtered(GfxProImx461Shadow *sh,
     }
     return rc;
 }
-
-/* =========================================================================
- * 4. Verified GFX100S 2.13 Live GPIO 44 Rail BL Hooks (VD #2 Preserved!)
- *    Uses weak gfx_pro_hil_hw_now_us() (Timer 7 down-counter fix!) so this
- *    TU stays 0 *UND* standalone and auto-binds in unified builds.
- * ========================================================================= */
-
-PRO_SHARED_STATE GfxProShutterRailState g_pro_shutter_rail;
-
-#if defined(__arm__)
-__attribute__((weak))
-uint64_t gfx_pro_hil_hw_now_us(void) {
-    return 0ULL;
-}
-
-PRO_SHUTTER_NO_NEON
-static void hw_rail_gpio_write(uint32_t pin, uint32_t level, void *ctx) {
-    (void)ctx;
-    typedef void (*StockGpioWriteFn)(uint32_t, uint32_t);
-    ((StockGpioWriteFn)(uintptr_t)GFX_PRO_FW_GPIO_WRITE_ADDR)(pin, level);
-}
-
-PRO_SHUTTER_NO_NEON
-static void hw_rail_usleep_us(uint32_t usec, void *ctx) {
-    (void)ctx;
-    typedef void (*StockUsleepFn)(uint32_t);
-    ((StockUsleepFn)(uintptr_t)GFX_PRO_FW_USLEEP_ADDR)(usec);
-}
-
-PRO_SHUTTER_NO_NEON
-static uint32_t hw_rail_now_us(void *ctx) {
-    (void)ctx;
-    return (uint32_t)gfx_pro_hil_hw_now_us();
-}
-
-static const GfxProRailOps k_hw_rail_ops = {
-    hw_rail_gpio_write,
-    hw_rail_usleep_us,
-    hw_rail_now_us,
-    (void *)0
-};
-
-PRO_SHUTTER_NO_NEON
-void gfx_pro_shutter_rail_wait_5ms_hook(uint32_t usec) {
-    uint32_t now;
-    /* Fail-safe: if Timer 7 reader returned 0 or non-5ms delay requested, call stock verbatim. */
-    if (usec != GFX_PRO_SHUTTER_RAIL_SETTLE_US || (now = hw_rail_now_us((void *)0)) == 0u) {
-        hw_rail_usleep_us(usec, (void *)0);
-        return;
-    }
-    /* Stock already drove GPIO 44 HIGH immediately before calling usleep(5000). */
-    (void)rail_ensure_ready_ex(&g_pro_shutter_rail, &k_hw_rail_ops, GFX_PRO_SHUTTER_MS, 1u, now);
-}
-
-PRO_SHUTTER_NO_NEON
-void gfx_pro_shutter_rail_gpio_off_hook(uint32_t pin, uint32_t level) {
-    if (pin == GFX_PRO_SHUTTER_RAIL_GPIO && level == 0u) {
-        /* 1 = drove LOW under lock, 2 = lock contended (bail cleanly, zero unlocked GPIO write). */
-        if (rail_power_off_ex(&g_pro_shutter_rail, &k_hw_rail_ops) != 0u) {
-            return;
-        }
-    }
-    hw_rail_gpio_write(pin, level, (void *)0);
-}
-
-PRO_SHUTTER_NO_NEON
-void gfx_pro_shutter_rail_s1_press_hw(uint32_t shutter_mode) {
-    (void)gfx_pro_rail_on_s1_press(&g_pro_shutter_rail, &k_hw_rail_ops, shutter_mode);
-}
-
-PRO_SHUTTER_NO_NEON
-void gfx_pro_shutter_rail_s1_release_hw(void) {
-    gfx_pro_rail_on_s1_release(&g_pro_shutter_rail, &k_hw_rail_ops);
-}
-
-PRO_SHUTTER_NO_NEON
-void gfx_pro_shutter_rail_tick_hw(void) {
-    (void)gfx_pro_rail_tick(&g_pro_shutter_rail, &k_hw_rail_ops);
-}
-#else
-PRO_SHUTTER_NO_NEON
-void gfx_pro_shutter_rail_wait_5ms_hook(uint32_t usec) { (void)usec; }
-PRO_SHUTTER_NO_NEON
-void gfx_pro_shutter_rail_gpio_off_hook(uint32_t pin, uint32_t level) { (void)pin; (void)level; }
-PRO_SHUTTER_NO_NEON
-void gfx_pro_shutter_rail_s1_press_hw(uint32_t shutter_mode) { (void)shutter_mode; }
-PRO_SHUTTER_NO_NEON
-void gfx_pro_shutter_rail_s1_release_hw(void) {}
-PRO_SHUTTER_NO_NEON
-void gfx_pro_shutter_rail_tick_hw(void) {}
-#endif

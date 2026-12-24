@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef PRO_STOCK_BOOT_MATH_TURBO_H
 #define PRO_STOCK_BOOT_MATH_TURBO_H
 
@@ -16,8 +17,7 @@ extern "C" {
  *   1. ev_log2_pow2_div       @ 0x0238f9e8 (LUT @ 0x0275a9f8)
  *   2. ev_log2_u32            @ 0x0238fac4 (LUT @ 0x0275aac4)
  *   3. __aeabi_uldivmod       @ 0x0005b2a0 (restoring loop @ 0x0005b2dc)
- *   4. Lens Wake Catalog Cache for 0x012247b4 (ctrl @ 0x01c670a0,
- *      identity @ 0x01879c04, mount detect GPIO 0.11 active-low)
+ *   4. Offline lens wake cache. No live catalog binding is verified.
  * ============================================================================ */
 
 #define PRO_EV_LOG2_STOCK_LUT_ADDR      0x0275A9F8u
@@ -47,7 +47,7 @@ typedef struct ProLensIdentity {
     uint32_t serial_hash;
     uint8_t  fw_bcd_major;   /* 0x01879c04 + 0x53 (read by 0x0122d058) */
     uint8_t  fw_bcd_minor;   /* 0x01879c04 + 0x54 (read by 0x0122d058) */
-    uint16_t total_blocks;   /* 0x01c670a0 + 0x48 (2048 B blocks) */
+    uint16_t total_blocks;   /* Validated count of retained 2048 B blocks */
 } ProLensIdentity;
 
 typedef struct ProLensWakeCache {
@@ -91,7 +91,7 @@ uint64_t gfx_pro_uldivmod_c(uint64_t num, uint64_t den, uint64_t *rem_out);
 void gfx_pro_aeabi_uldivmod_turbo(void);
 #endif
 
-/* 3. Lens-Identity Wake-from-Sleep Catalog Cache (for 0x012247b4 / 0x01c670a0). */
+/* 3. Lens-identity wake cache for verified complete catalog images. */
 uint32_t pro_lens_wake_crc32(const uint8_t *buf, uint32_t len);
 void     pro_lens_wake_cache_init(ProLensWakeCache *cache);
 void     pro_lens_wake_cache_invalidate_on_detach(ProLensWakeCache *cache);
@@ -119,6 +119,14 @@ uint32_t pro_lens_wake_cache_try_reuse(
     uint32_t is_wake_from_sleep,
     uint32_t gpio_0_11_level
 );
+
+/* Caller must provide a complete resident image, serialized owner, detach
+ * invalidation and stable identity. Pass a NULL cache to always run reload.
+ * The active-low input is 0 when seated. A successful reload returns zero. */
+int32_t pro_lens_wake_load(ProLensWakeCache *cache, const ProLensIdentity *id,
+                           const uint8_t *catalog, uint32_t bytes,
+                           uint32_t wake, uint32_t seated_low,
+                           int32_t (*reload)(void *), void *context);
 
 #ifdef __cplusplus
 }

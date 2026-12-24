@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S 2.13 Pro 3A (AE/AWB) & PDAF (`paf_sub0/1` + RANSAC) Real-Silicon VFPv4-D16 Accelerators
  *

@@ -1,7 +1,7 @@
 /*
  * GFX100S (Firmware 2.13) Top Sub-LCD (`TSK_DOTLCD`, 304x230 1-bit) Pro HUD Engine
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Strictly freestanding ARMv7 Cortex-A7 (`-Os -marm -mfpu=vfpv3-d16 -Wall -Wextra -Werror`):
  *   - 100% pure integer math: ZERO VFP/NEON, ZERO D16..D31 / Q8..Q15
@@ -22,9 +22,9 @@
 #endif
 #if defined(__arm__)
 #include "pro_hw_diag_log.h"
+#include "pro_native_menus.h"
 #include "pro_timecode_sync.h"
-extern ProTcLiveCtrl g_pro_tc_live_ctrl __attribute__((weak));
-extern ProTcTelem g_pro_tc_telem __attribute__((weak));
+extern uint32_t gfx_pro_tc_display_word(void) __attribute__((weak));
 __attribute__((weak)) int gfx_pro_soft_sleep_should_draw_toplcd_badge(void) { return 0; }
 __attribute__((weak)) void gfx_pro_soft_sleep_stamp_toplcd_badge(uint8_t *fb_rot180) { (void)fb_rot180; }
 #endif
@@ -72,7 +72,7 @@ static const GfxProTopLcdTelemetry k_default_telem = {
     76u,                           /* audio_peak_l_pct */
     70u,                           /* audio_peak_r_pct */
     1u,                            /* audio_safety_track (-12 dB) */
-    1u, 23u, 45u, 12u, 0u,         /* SMPTE TC 01:23:45:12 */
+    0xFFu, 0u, 0u, 0u, 0u,         /* No recorder timecode until first valid snapshot */
     2u,                            /* hist_shad_clip_x10 (0.2%) */
     14u,                           /* hist_high_clip_x10 (1.4%) */
     3,                             /* exp_ev_x10 (+0.3 EV) */
@@ -134,7 +134,18 @@ PRO_TLCD_NOINLINE static int tlcd_ensure_init(void)
         __atomic_compare_exchange_n(&g_toplcd_inited, &st, 1u, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         tlcd_memcpy(&g_toplcd_cfg, &k_default_cfg, sizeof(g_toplcd_cfg));
+#if defined(__arm__)
+        /* Host fixtures include example exposure, audio and contact details.
+         * The live overlay starts off and uses only measured fields. */
+        g_toplcd_cfg.enabled = 0u;
+        g_toplcd_cfg.enable_poweroff_screen = 0u;
+        g_toplcd_telem.tc_hh = 0xffu;
+        g_toplcd_telem.batt_pct = 0xffu;
+        g_toplcd_telem.pwb_temp_c = -999;
+        g_toplcd_telem.batt_temp_c = -999;
+#else
         tlcd_memcpy(&g_toplcd_telem, &k_default_telem, sizeof(g_toplcd_telem));
+#endif
         __atomic_store_n(&g_toplcd_inited, 2u, __ATOMIC_RELEASE);
         return 1;
     }
@@ -645,6 +656,7 @@ PRO_TLCD_NOINLINE static void tlcd_draw_zone_a(int32_t ox, int32_t oy, const Gfx
     uint32_t pct = (t->batt_pct > 100u) ? 100u : (uint32_t)t->batt_pct;
     int32_t i;
 
+    if (t->batt_pct > 100u) return;
     tlcd_clr(ox, oy, 58, 130);
     tlcd_fill(ox, oy + 2, 1, 126);
 
@@ -672,8 +684,32 @@ PRO_TLCD_NOINLINE static void tlcd_draw_zone_a(int32_t ox, int32_t oy, const Gfx
         (void)tlcd_str(ox + 24, ry + 11, buf, st);
     }
     tlcd_hl(ox + 4, oy + 91, 52);
-    tlcd_s1(ox + 7, oy + 95, "PRO LUT");
+    tlcd_s1(ox + 15, oy + 95, "COLOR");
+#if defined(__arm__)
+    /* Stock films by the number stock keeps for the film in use, 0x01C97F31, in photo and movie mode alike.
+     * The name is read from stock's own lists of names, which are always in memory. The letters after it are a filter.
+     * Four films have no name there that fits into 6 characters. They get a short form. */
+    static const struct { uint32_t name; char more[7]; } films[] = {
+        {0x014867D4u, ""}, {0x01468795u, ""}, {0u, ""}, {0x01468769u, ""}, {0u, ""}, {0x01486824u, ""}, {0u, ""},
+        {0x0143DA7Eu, ""}, {0x0143DA7Eu, "+R"}, {0x0143DA7Eu, "+Y"}, {0x0143DA7Eu, "+G"}, {0u, "PRO ST"}, {0u, "PRO HI"},
+        {0x01486900u, ""}, {0x01486978u, ""}, {0x01486978u, "+R"}, {0x01486978u, "+Y"}, {0x01486978u, "+G"},
+        {0x01486948u, ""}, {0u, "C NEG"}, {0x0148695Cu, ""}, {0u, "N NEG"}};
+    static const char tags[][7] = {"", "RA", "FC", "W+", "3D", "NAT", "NA", "NR"};
+    static const char logs[][7] = {"", "ACES", "LOG14", "LOG15", "HLG", "LOG12", "PARAM", "USER"};
+    uint32_t mode = gfx_pro_native_menus_get_film_sim_pro();
+    uint32_t log = gfx_pro_native_menus_get_val(PRO_MENU_FLOG2_GAMUT);
+    uint32_t custom = gfx_pro_native_menus_get_val(PRO_MENU_CUSTOM_3D_LUT);
+    uint32_t film = *(const volatile uint8_t *)(uintptr_t)0x01C97F31u;
+    const char *tag = (log && log < 8u) ? logs[log] : custom == 1u ? "MON" : custom == 2u ? "CUBE" : tags[mode < 8u ? mode : 0u];
+    if (!tag[0] && film < sizeof films / sizeof *films) {
+        const volatile char *name = (const volatile char *)(uintptr_t)films[film].name;
+        uint32_t n = 0u, most = films[film].more[0] ? 4u : 6u;
+        while (name && n < most && name[n] >= 'A' && name[n] <= 'Z') { buf[n] = name[n]; ++n; }
+        tlcd_copy_str(buf + n, films[film].more, 6u - n, n ? "" : "--");
+    } else tlcd_copy_str(buf, tag, 6u, "--");
+#else
     tlcd_copy_str(buf, t->recipe_tag, 6u, "PRO");
+#endif
     tlcd_pill(ox + 4, oy + 106, WH16(52, 19), buf);
 }
 
@@ -750,7 +786,7 @@ PRO_TLCD_NOINLINE static void tlcd_draw_zone_b_level3(
     p_off = tlcd_draw_horizon(ox + 2, oy + 2, WH16((bw < 90) ? (bw - 4) : 68, 30), t);
 
     if (bw < 90) {
-        tlcd_draw_prefix_x10(ox + 5, oy + 35, 'Y', t->yaw_rel_deg10);
+        tlcd_draw_prefix_x10(ox + 5, oy + 35, 'P', t->pitch_deg10);
         return;
     }
 
@@ -761,6 +797,7 @@ PRO_TLCD_NOINLINE static void tlcd_draw_zone_b_level3(
     tlcd_draw_prefix_x10(ox + 81, oy + 17, 'P', t->pitch_deg10);
 
     tlcd_hl(ox + 4, oy + 32, bw - 8);
+    if (t == &g_toplcd_telem) return; /* No live yaw source. */
     tlcd_draw_yaw_bar(ox + 6, oy + 36, 64, t->yaw_rel_deg10);
     {
         int32_t yd = t->yaw_rel_deg10 / 10;
@@ -782,6 +819,11 @@ PRO_TLCD_NOINLINE static void tlcd_draw_movie_cinema_slate(const GfxProTopLcdTel
     uint32_t p;
     int32_t ox = 64, oy = 4, bw, sx, i;
 
+    if (t == &g_toplcd_telem) {
+        if (t->tc_hh >= 24u) return;
+        tlcd_clr(ox, oy + 57, 178, 22);
+        goto timecode;
+    }
     tlcd_clr(ox, oy, 178, 84);
     p = tlcd_fmt_x10(buf, (int32_t)t->shutter_angle_deg10, 0u);
     buf[p++] = '^'; buf[p] = '\0';
@@ -810,6 +852,8 @@ PRO_TLCD_NOINLINE static void tlcd_draw_movie_cinema_slate(const GfxProTopLcdTel
     }
 
     tlcd_hl(ox + 2, oy + 54, 174);
+timecode:
+    if (t->tc_hh >= 24u || t->tc_mm >= 60u || t->tc_ss >= 60u || t->tc_ff >= 60u) return;
     tlcd_pill(ox + 2, oy + 61, WH16(18, 14), "TC");
     {
         const uint8_t tc[4] = {t->tc_hh, t->tc_mm, t->tc_ss, t->tc_ff};
@@ -1354,20 +1398,13 @@ PRO_TLCD_NO_NEON int32_t gfx_pro_toplcd_flush_hook(uint32_t arg)
                 ui_tbl, PRO_TOPLCD_UI_WIDGET_SLOTS * PRO_TOPLCD_UI_WIDGET_STRIDE, scene_id);
         }
         if (!skip_render) {
-            if (&g_pro_tc_live_ctrl != (ProTcLiveCtrl *)0 &&
-                &g_pro_tc_telem != (ProTcTelem *)0 &&
-                g_pro_tc_live_ctrl.enabled != 0u) {
-                const uint8_t hh = g_pro_tc_telem.tc.hh;
-                const uint8_t mm = g_pro_tc_telem.tc.mm;
-                const uint8_t ss = g_pro_tc_telem.tc.ss;
-                const uint8_t ff = g_pro_tc_telem.tc.ff;
-                if (hh < 24u && mm < 60u && ss < 60u && ff < 60u) {
-                    __atomic_store_n(&g_toplcd_telem.tc_hh, hh, __ATOMIC_RELAXED);
-                    __atomic_store_n(&g_toplcd_telem.tc_mm, mm, __ATOMIC_RELAXED);
-                    __atomic_store_n(&g_toplcd_telem.tc_ss, ss, __ATOMIC_RELAXED);
-                    __atomic_store_n(&g_toplcd_telem.tc_ff, ff, __ATOMIC_RELAXED);
-                }
-            }
+            /* One atomic read prevents mixed digits at a minute rollover. */
+            uint32_t word = gfx_pro_tc_display_word ? gfx_pro_tc_display_word() : 0u;
+            g_toplcd_telem.tc_hh = (word >> 31) ? (uint8_t)((word >> 24) & 0x7Fu) : 0xFFu;
+            g_toplcd_telem.tc_mm = (uint8_t)(word >> 16);
+            g_toplcd_telem.tc_ss = (uint8_t)(word >> 8);
+            g_toplcd_telem.tc_ff = (uint8_t)word;
+            if (mode == PRO_TOPLCD_MODE_LEVEL3_FULL) mode = PRO_TOPLCD_MODE_UNKNOWN;
             uint32_t drawn = gfx_pro_toplcd_render_fb(
                 fb, PRO_TOPLCD_FB_BYTES, mode, &g_toplcd_cfg, &g_toplcd_telem);
             if (mode == PRO_TOPLCD_MODE_POWEROFF && drawn != 0u) {
@@ -1416,7 +1453,8 @@ PRO_TLCD_NO_NEON int32_t gfx_pro_toplcd_poweroff_hook(
             __atomic_store_n(&g_poweroff_latched, 0u, __ATOMIC_RELEASE);
         }
         gfx_pro_diag_mark(PRO_DIAG_ST_PWROFF_EXIT, (uint32_t)ret, 0u);
-        if (allow_strip != 0u) {
+        /* The rear panel can turn off during the stock top LCD update. */
+        if (allow_strip != 0u && *(const volatile uint8_t *)(uintptr_t)0x018A4186u == 1u) {
             gfx_pro_diag_draw_shutdown_strip(PRO_DIAG_ST_PWROFF_EXIT);
         }
         return ret;

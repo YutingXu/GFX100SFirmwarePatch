@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S Pro Firmware Suite — Physical Fn Custom Bindings, Minimalist Programmable
  * Bulb Timer (1s - 999m), Hyperfocal Snap Focus (Hyperfocal Fastshot), 3-Arrow
@@ -10,6 +11,17 @@
  */
 
 #include "pro_fn_bulb_snap.h"
+#ifdef PRO_MESSAGES
+#include "pro_message.h"
+#define FN_SAY(menu, value) gfx_pro_msg_fn(menu, value)
+#define FN_BOX_SHOWN() gfx_pro_msg_box_shown()
+#else
+#define FN_SAY(menu, value) ((void)0)
+#define FN_BOX_SHOWN() 0u
+#endif
+#include "pro_native_menus.h"
+#include "pro_font5x7.h"
+#include "pro_sd_ready.h"
 
 /* ============================================================================
  * Shared Internal Pure-Integer Helpers & XP4 ABGR8888 Straight-Alpha Drawing
@@ -46,81 +58,19 @@ static u32 fbs_udiv64_32(u64 num, u32 den) {
     return q;
 }
 
-/* Compact row-major 5x7 uppercase ASCII font (chars 32..95, bit0..4 = cols 0..4) */
-static const u8 kFbsFont5x7[64][7] = {
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00}, {0x04,0x04,0x04,0x04,0x04,0x00,0x04},
-    {0x0A,0x0A,0x0A,0x00,0x00,0x00,0x00}, {0x0A,0x0A,0x1F,0x0A,0x1F,0x0A,0x0A},
-    {0x04,0x1E,0x05,0x0E,0x14,0x0F,0x04}, {0x03,0x13,0x08,0x04,0x02,0x19,0x18},
-    {0x06,0x09,0x05,0x02,0x15,0x09,0x16}, {0x06,0x04,0x02,0x00,0x00,0x00,0x00},
-    {0x08,0x04,0x02,0x02,0x02,0x04,0x08}, {0x02,0x04,0x08,0x08,0x08,0x04,0x02},
-    {0x00,0x04,0x15,0x0E,0x15,0x04,0x00}, {0x00,0x04,0x04,0x1F,0x04,0x04,0x00},
-    {0x00,0x00,0x00,0x00,0x06,0x04,0x02}, {0x00,0x00,0x00,0x1F,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x06,0x06}, {0x00,0x10,0x08,0x04,0x02,0x01,0x00},
-    {0x0E,0x11,0x19,0x15,0x13,0x11,0x0E}, {0x04,0x06,0x04,0x04,0x04,0x04,0x0E},
-    {0x0E,0x11,0x10,0x08,0x04,0x02,0x1F}, {0x1F,0x08,0x04,0x08,0x10,0x11,0x0E},
-    {0x08,0x0C,0x0A,0x09,0x1F,0x08,0x08}, {0x1F,0x01,0x0F,0x10,0x10,0x11,0x0E},
-    {0x0C,0x02,0x01,0x0F,0x11,0x11,0x0E}, {0x1F,0x10,0x08,0x04,0x02,0x02,0x02},
-    {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, {0x0E,0x11,0x11,0x1E,0x10,0x08,0x06},
-    {0x00,0x06,0x06,0x00,0x06,0x06,0x00}, {0x00,0x06,0x06,0x00,0x06,0x04,0x02},
-    {0x08,0x04,0x02,0x01,0x02,0x04,0x08}, {0x00,0x00,0x1F,0x00,0x1F,0x00,0x00},
-    {0x02,0x04,0x08,0x10,0x08,0x04,0x02}, {0x0E,0x11,0x10,0x08,0x04,0x00,0x04},
-    {0x0E,0x11,0x10,0x16,0x15,0x15,0x0E}, {0x0E,0x11,0x11,0x11,0x1F,0x11,0x11},
-    {0x0F,0x11,0x11,0x0F,0x11,0x11,0x0F}, {0x0E,0x11,0x01,0x01,0x01,0x11,0x0E},
-    {0x07,0x09,0x11,0x11,0x11,0x09,0x07}, {0x1F,0x01,0x01,0x0F,0x01,0x01,0x1F},
-    {0x1F,0x01,0x01,0x0F,0x01,0x01,0x01}, {0x0E,0x11,0x01,0x1D,0x11,0x11,0x1E},
-    {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}, {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E},
-    {0x1C,0x08,0x08,0x08,0x08,0x09,0x06}, {0x11,0x09,0x05,0x03,0x05,0x09,0x11},
-    {0x01,0x01,0x01,0x01,0x01,0x01,0x1F}, {0x11,0x1B,0x15,0x15,0x11,0x11,0x11},
-    {0x11,0x11,0x13,0x15,0x19,0x11,0x11}, {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E},
-    {0x0F,0x11,0x11,0x0F,0x01,0x01,0x01}, {0x0E,0x11,0x11,0x11,0x15,0x09,0x16},
-    {0x0F,0x11,0x11,0x0F,0x05,0x09,0x11}, {0x1E,0x01,0x01,0x0E,0x10,0x10,0x0F},
-    {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}, {0x11,0x11,0x11,0x11,0x11,0x11,0x0E},
-    {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}, {0x11,0x11,0x11,0x15,0x15,0x15,0x0A},
-    {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}, {0x11,0x11,0x11,0x0A,0x04,0x04,0x04},
-    {0x1F,0x10,0x08,0x04,0x02,0x01,0x1F}, {0x0E,0x02,0x02,0x02,0x02,0x02,0x0E},
-    {0x00,0x01,0x02,0x04,0x08,0x10,0x00}, {0x0E,0x08,0x08,0x08,0x08,0x08,0x0E},
-    {0x04,0x0A,0x11,0x00,0x00,0x00,0x00}, {0x00,0x00,0x00,0x00,0x00,0x00,0x1F},
-};
-
-/*
- * Minimalist sleek geometric sans-serif large numerals (10x16 bitmap, 0..9 + ':').
- * Slim 2-px strokes with subtle chamfered corners for refined Scandinavian typography!
- * Bit 0 = leftmost column, bit 9 = rightmost column.
- */
-static const u16 kHassyDigits[11][16] = {
-    /* 0 */
-    {0x00F8,0x01FC,0x038E,0x0306,0x0306,0x0306,0x0306,0x0306,
-     0x0306,0x0306,0x0306,0x0306,0x0306,0x038E,0x01FC,0x00F8},
-    /* 1 */
-    {0x0060,0x0070,0x0078,0x006C,0x0060,0x0060,0x0060,0x0060,
-     0x0060,0x0060,0x0060,0x0060,0x0060,0x0060,0x01FC,0x01FC},
-    /* 2 */
-    {0x00F8,0x01FC,0x038E,0x0306,0x0300,0x0300,0x0180,0x00C0,
-     0x0060,0x0030,0x0018,0x000C,0x0006,0x0006,0x03FE,0x03FE},
-    /* 3 */
-    {0x00F8,0x01FC,0x038E,0x0306,0x0300,0x0300,0x01C0,0x00F0,
-     0x01C0,0x0300,0x0300,0x0300,0x0306,0x038E,0x01FC,0x00F8},
-    /* 4 */
-    {0x0180,0x01C0,0x01E0,0x01B0,0x0198,0x018C,0x0186,0x0186,
-     0x0186,0x03FE,0x03FE,0x0180,0x0180,0x0180,0x0180,0x0180},
-    /* 5 */
-    {0x03FE,0x03FE,0x0006,0x0006,0x0006,0x00FE,0x01FE,0x0386,
-     0x0300,0x0300,0x0300,0x0300,0x0306,0x038E,0x01FC,0x00F8},
-    /* 6 */
-    {0x00F8,0x01FC,0x038E,0x0006,0x0006,0x0006,0x00FE,0x01FE,
-     0x038E,0x0306,0x0306,0x0306,0x0306,0x038E,0x01FC,0x00F8},
-    /* 7 */
-    {0x03FE,0x03FE,0x0300,0x0180,0x0180,0x00C0,0x00C0,0x0060,
-     0x0060,0x0030,0x0030,0x0030,0x0018,0x0018,0x0018,0x0018},
-    /* 8 */
-    {0x00F8,0x01FC,0x038E,0x0306,0x0306,0x038E,0x01FC,0x00F8,
-     0x01FC,0x038E,0x0306,0x0306,0x0306,0x038E,0x01FC,0x00F8},
-    /* 9 */
-    {0x00F8,0x01FC,0x038E,0x0306,0x0306,0x0306,0x0306,0x038E,
-     0x01FE,0x00FE,0x0300,0x0300,0x0306,0x038E,0x01FC,0x00F8},
-    /* : (index 10) */
-    {0x0000,0x0000,0x0000,0x0000,0x0030,0x0030,0x0000,0x0000,
-     0x0000,0x0000,0x0030,0x0030,0x0000,0x0000,0x0000,0x0000}
+/* Countdown digits 0 to 9 and a colon, 10x16, drawn by tools/gen_artwork.py. Bit 0 is the left column. */
+static const u16 kFbsDigits[11][16] = {
+    {0x00FC, 0x01FE, 0x0387, 0x0303, 0x0303, 0x0303, 0x0303, 0x0303, 0x0303, 0x0303, 0x0303, 0x0303, 0x0303, 0x0387, 0x01FE, 0x00FC},
+    {0x0060, 0x0070, 0x0078, 0x0068, 0x0060, 0x0060, 0x0060, 0x0060, 0x0060, 0x0060, 0x0060, 0x0060, 0x0060, 0x0060, 0x0060, 0x0060},
+    {0x00FC, 0x01FE, 0x0387, 0x0303, 0x0303, 0x0300, 0x0300, 0x0180, 0x00C0, 0x0060, 0x0030, 0x0018, 0x000C, 0x0006, 0x03FF, 0x03FF},
+    {0x00FC, 0x01FE, 0x0387, 0x0303, 0x0303, 0x0300, 0x0380, 0x01F8, 0x01F8, 0x0380, 0x0300, 0x0303, 0x0303, 0x0387, 0x01FE, 0x00FC},
+    {0x0030, 0x0030, 0x0018, 0x0018, 0x000C, 0x000C, 0x018C, 0x0186, 0x0186, 0x0183, 0x03FF, 0x03FF, 0x0180, 0x0180, 0x0180, 0x0180},
+    {0x01FF, 0x01FF, 0x0003, 0x0003, 0x0003, 0x0003, 0x00FF, 0x01FF, 0x0380, 0x0300, 0x0300, 0x0303, 0x0303, 0x0387, 0x01FE, 0x00FC},
+    {0x00FC, 0x01FE, 0x0387, 0x0303, 0x0303, 0x0003, 0x007B, 0x01FF, 0x0187, 0x0303, 0x0303, 0x0303, 0x0303, 0x0387, 0x01FE, 0x00FC},
+    {0x03FF, 0x03FF, 0x0300, 0x0180, 0x0180, 0x0180, 0x00C0, 0x00C0, 0x00E0, 0x0060, 0x0060, 0x0070, 0x0030, 0x0030, 0x0038, 0x0018},
+    {0x00FC, 0x01FE, 0x0387, 0x0303, 0x0303, 0x0303, 0x0387, 0x01FE, 0x01FE, 0x0387, 0x0303, 0x0303, 0x0303, 0x0387, 0x01FE, 0x00FC},
+    {0x00FC, 0x01FE, 0x0387, 0x0303, 0x0303, 0x0303, 0x0303, 0x0386, 0x03FE, 0x0378, 0x0300, 0x0303, 0x0303, 0x0387, 0x01FE, 0x00FC},
+    {0x0000, 0x0000, 0x0000, 0x0000, 0x0030, 0x0030, 0x0000, 0x0000, 0x0000, 0x0000, 0x0030, 0x0030, 0x0000, 0x0000, 0x0000, 0x0000},
 };
 
 typedef struct {
@@ -204,9 +154,7 @@ static void fbs_draw_str_raw(const FbsCanvas *c, int x, int y, const char *s,
     int step = 5 * scale + tracking;
     while (*s) {
         char ch = *s++;
-        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
-        if (ch < 32 || ch > 95) ch = ' ';
-        fbs_draw_mono_glyph(c, x, y, kFbsFont5x7[ch - 32], 7, 0, scale, col);
+        fbs_draw_mono_glyph(c, x, y, pro_glyph5x7(ch), 7, 0, scale, col);
         x += step;
     }
 }
@@ -221,12 +169,12 @@ static void fbs_draw_str_outlined(const FbsCanvas *c, int x, int y, const char *
 }
 
 __attribute__((noinline))
-static void fbs_draw_hassy_digit_outlined(const FbsCanvas *c, int x, int y,
+static void fbs_draw_digit_outlined(const FbsCanvas *c, int x, int y,
                                           int glyph_idx, int scale, u32 col, u32 halo) {
     if (glyph_idx < 0 || glyph_idx > 10) return;
     for (int k = 0; k < 5; k++) {
         fbs_draw_mono_glyph(c, x + kHaloDxy[k][0], y + kHaloDxy[k][1],
-                            kHassyDigits[glyph_idx], 16, 1, scale, (k < 4) ? halo : col);
+                            kFbsDigits[glyph_idx], 16, 1, scale, (k < 4) ? halo : col);
     }
 }
 
@@ -400,7 +348,7 @@ static const char *const kProFnNames[PRO_FN_ID_COUNT] = {
     "BULB TIMER",
     "GLASS EFFECT",
     "STARLIGHT MODE",
-    "EL ZONE / SCOPES",
+    "CINEMA SCOPES",
     "FOCUS POINT DISP",
     "IBIS AUTO-LEVEL",
     "SURROUND VIEW"
@@ -411,15 +359,17 @@ static const char *const kLiveNdToasts[8] = {
     "LIVE ND: ND16", "LIVE ND: ND32", "LIVE ND: ND64", "LIVE ND: ND64"
 };
 
-static const char *const kScopesToasts[5] = {
-    "SCOPES: OFF", "SCOPES: EL ZONE", "SCOPES: WAVEFORM",
-    "SCOPES: VECTOR", "SCOPES: ALL"
+static const char *const kScopesToasts[8] = {            /* same order as the CINEMA SCOPES row */
+    "SCOPES: OFF", "SCOPES: WAVEFORM", "SCOPES: VECTOR", "SCOPES: HISTOGRAM",
+    "SCOPES: CLIP", "SCOPES: ALL", "SCOPES: FALSE COLOR", "SCOPES: EV ZONES"
 };
 
-static const char *const kSurroundToasts[6] = {
-    "SURROUND: OFF", "SURROUND: 65:24", "SURROUND: 3:4",
-    "SURROUND: 1:1", "SURROUND: 2.39", "SURROUND: RANGEFINDR"
+static const char *const kSurroundToasts[] = {
+    "SURROUND: OFF", "SURROUND: 65:24", "SURROUND: 17:6",
+    "SURROUND: 3:4", "SURROUND: 7:6", "SURROUND: 5:4",
+    "SURROUND: 1:1", "SURROUND: 2.39", "SURROUND: BRIGHTLINE"
 };
+#define FN_SURROUND_COUNT (sizeof(kSurroundToasts) / sizeof(kSurroundToasts[0]))
 
 void gfx_pro_fn_init(ProFnState *st) {
     if (!st) return;
@@ -427,6 +377,9 @@ void gfx_pro_fn_init(ProFnState *st) {
 }
 
 const char *gfx_pro_fn_action_name(u32 func_id) {
+    if (func_id == PRO_FN_ID_SCREENSHOT) {
+        return "SCREENSHOT TO SD";
+    }
     if (func_id >= PRO_FN_ID_BASE && func_id <= PRO_FN_ID_MAX) {
         return kProFnNames[func_id - PRO_FN_ID_BASE];
     }
@@ -437,6 +390,9 @@ const char *gfx_pro_fn_action_name(u32 func_id) {
 }
 
 static int fbs_fn_id_to_idx(u32 func_id) {
+    if (func_id == PRO_FN_ID_SCREENSHOT) {
+        return (int)PRO_FN_ID_COUNT;
+    }
     if (func_id >= PRO_FN_ID_BASE && func_id <= PRO_FN_ID_MAX) {
         return (int)(func_id - PRO_FN_ID_BASE);
     }
@@ -474,7 +430,7 @@ u32 gfx_pro_fn_dispatch(ProFnState *st, u32 func_id, ProFnDispatchResult *out) {
     if (idx < 0) return 0u; /* Pass through to stock 0x020DEBC8 jump table */
 
     u8 new_val = 0u;
-    const char *toast = kProFnNames[idx];
+    const char *toast = (idx == (int)PRO_FN_ID_COUNT) ? "SCREENSHOT TO SD" : kProFnNames[idx];
 
     switch ((u32)idx) {
         case 0u: /* LIVE ND */
@@ -502,8 +458,8 @@ u32 gfx_pro_fn_dispatch(ProFnState *st, u32 func_id, ProFnDispatchResult *out) {
             new_val = st->starlight_mode_on;
             toast   = new_val ? "STARLIGHT: ON" : "STARLIGHT: OFF";
             break;
-        case 5u: /* EL ZONE / SCOPES */
-            st->scopes_mode = (u8)((st->scopes_mode + 1u) % 5u);
+        case 5u: /* CINEMA SCOPES */
+            st->scopes_mode = (u8)((st->scopes_mode + 1u) & 7u);
             new_val = st->scopes_mode;
             toast   = kScopesToasts[new_val];
             break;
@@ -518,9 +474,13 @@ u32 gfx_pro_fn_dispatch(ProFnState *st, u32 func_id, ProFnDispatchResult *out) {
             toast   = new_val ? "IBIS LEVEL: ON" : "IBIS LEVEL: OFF";
             break;
         case 8u: /* SURROUND VIEW */
-            st->surround_view_mode = (u8)((st->surround_view_mode + 1u) % 6u);
+            st->surround_view_mode = (u8)((st->surround_view_mode + 1u) % FN_SURROUND_COUNT);
             new_val = st->surround_view_mode;
             toast   = kSurroundToasts[new_val];
+            break;
+        case 9u: /* SCREENSHOT TO SD (PRO_FN_ID_SCREENSHOT = 119) */
+            new_val = 1u;
+            toast   = "SCR TO SD";
             break;
         default:
             return 0u;
@@ -538,6 +498,9 @@ u32 gfx_pro_fn_dispatch(ProFnState *st, u32 func_id, ProFnDispatchResult *out) {
 
 u32 gfx_pro_fn_dispatch_high_only(ProFnState *st, u32 func_id, ProFnDispatchResult *out) {
     /* Strictly pass stock 2.13 Fn IDs 0..109 (esp. active 102 @ 0x020dff50 & 100/101) through */
+    if (func_id == PRO_FN_ID_SCREENSHOT) {
+        return gfx_pro_fn_dispatch(st, func_id, out);
+    }
     if (func_id < PRO_FN_SAFE_HIGH_BASE || func_id >= PRO_FN_SAFE_HIGH_BASE + PRO_FN_ID_COUNT) {
         if (out) fbs_memclr(out, (u32)sizeof(*out));
         return 0u;
@@ -887,7 +850,7 @@ u32 gfx_pro_bulb_draw_osd_abgr(
     for (int i = 0; i < tpos; i++) {
         int g = (tbuf[i] == ':') ? 10 : (tbuf[i] - '0');
         int draw_x = (g == 10) ? (dx - 2 * dscale) : dx;
-        fbs_draw_hassy_digit_outlined(&cv, draw_x, dy, g, dscale, pal.white, pal.halo);
+        fbs_draw_digit_outlined(&cv, draw_x, dy, g, dscale, pal.white, pal.halo);
         dx += (g == 10) ? c_adv : d_adv;
     }
 
@@ -1305,52 +1268,524 @@ u32 gfx_pro_rec_tally_draw_osd_abgr(
 }
 
 /* ============================================================================
- * 4. Live ARMv7-A Trampoline for Master Fn Dispatcher (0x020DEBC8)
+ * 4. Screenshot to SD Card (`A:\SCR_0001.BMP`, uncompressed 24-bit BGR)
+ *    & Live ARMv7-A Trampoline for Master Fn Dispatcher (0x020DEBC8)
  *
  * Verified GFX100S 2.13 disassembly:
  *   0x020DEBC8: e92d4830  push {r4, r5, r11, lr}   (16 B, 8B-aligned)
  *   0x020DEBCC: e28db00c  add  r11, sp, #12
  *   0x020DEBD8: ldr r3, =0x01CBFB70
- *   0x020DEBDC: ldrb r0, [r3, #0x4B8]              (active slot @ 0x01CC0028)
+ *   0x020DEBDC: ldrb r0, [r3, #0x4B8]              (active slot 1..20 @ 0x01CC0028)
  *   0x020DEBE0: bl  0x01159020                     (stock get_fn_assigned)
  *   0x020DEBE8: cmp r0, #109; ldrls pc, [pc, r0, lsl #2]
  *
- * Callers (e.g. 0x01FBAEB0) pass scalar event code in r0 (NOT a pointer!) and
- * treat return 0 as handled/no-op (matching 0x020E0BE4), 3 as error/unhandled.
+ * Verified GFX100S 2.13 LCDC1 (0xFFFA9000, NOT 0xFFF20000!) & Async File I/O:
+ *   LCDC1 +0x008 layer_en (bit 4=Video, bit 12=OSD Picture)
+ *   LCDC1 +0x040/+0x044 pic_hi/pic_lo (ABGR8888: byte0=A,1=B,2=G,3=R)
+ *   LCDC1 +0x050/+0x054 pic_pitch (px) / pic_src_size ((h<<16)|w)
+ *   LCDC1 +0x164/+0x168 vid_hi/vid_lo (YyCbCr422: [Y0,Y1,Cb,Cr])
+ *   LCDC1 +0x16C/+0x170 vid_pitch (4-px/8-B units) / vid_src_size ((h<<16)|w)
+ *   fs_open  @ 0x012B30B4(cb, path, mode=3) -> fh (0=fail)
+ *   fs_write @ 0x012B3258(cb, fh, len, buf)
+ *   fs_close @ 0x012B3320(cb, fh, 0, 0)
+ *   sleep_ms @ 0x012B60A4(ms)
  *
- * Fail-closed contract:
- *   - PRO_MENU_PRO_FN_SHORTCUTS (id=47) == 0 -> immediate replay to 0x020DEBCC
- *   - Stock IDs 0..109 (incl. active 102 @ 0x020DFF50) -> replay to 0x020DEBCC
- *   - Unused high Pro IDs 110..118 -> handled in RAM (ZERO BKUP writes) -> 0
+ * Only the four explicit Fn1 choices override the stock dispatcher. OFF,
+ * unknown values and every other slot replay the original prologue.
  * ============================================================================ */
 
-#define PRO_MENU_ID_PRO_FN_SHORTCUTS  47u
 #define PRO_FN_ACTIVE_SLOT_ADDR       0x01CC0028u /* *(u8 *)(0x01CBFB70 + 0x4B8) */
 #define PRO_FN_DISPATCH_REPLAY_ADDR   0x020DEBCCu
 
+#define PRO_SCR_LCDC1_BASE            0xFFFA9000u
+#define PRO_SCR_LCDC_LAYER_EN         (0x008u / 4u)
+#define PRO_SCR_LCDC_PIC_HI           (0x040u / 4u)
+#define PRO_SCR_LCDC_PIC_LO           (0x044u / 4u)
+#define PRO_SCR_LCDC_PIC_PITCH        (0x050u / 4u)
+#define PRO_SCR_LCDC_PIC_SZ           (0x054u / 4u)
+#define PRO_SCR_LCDC_VID_HI           (0x164u / 4u)
+#define PRO_SCR_LCDC_VID_LO           (0x168u / 4u)
+#define PRO_SCR_LCDC_VID_PITCH        (0x16Cu / 4u)
+#define PRO_SCR_LCDC_VID_SZ           (0x170u / 4u)
+#define PRO_SCR_SDRAM_MIN             0x00100000u
+#define PRO_SCR_SDRAM_MAX             0x80000000u
+
+#define PRO_SCR_FW_FS_MOUNT_STATE     0x012B2664u /* u32(drive_char): 4 = mounted & ready */
+#define PRO_SCR_FS_MOUNTED_READY      4u
+#define PRO_SCR_FS_SLOT_MAP_ADDR      0x019D6F9Cu /* i32[2]: -1 if unmounted, 0/1 if mapped */
+#define PRO_SCR_FS_VTABLE_TBL_ADDR    0x019D7270u /* u32[2]: FileX driver vtable ptrs */
+#define PRO_SCR_FS_DRIVER_OPEN        0x64u       /* vtable: open(cb, path, mode) */
+#define PRO_SCR_FW_FS_WRITE           0x012B3258u
+#define PRO_SCR_FW_FS_CLOSE           0x012B3320u
+#define PRO_SCR_FW_SLEEP_MS           0x012B60A4u
+#define PRO_SCR_FS_MODE_CREATE_WRITE  3u
+#define PRO_SCR_FS_POLL_MAX           200u /* 200 * 10 ms = 2.0 s bounded timeout */
+#define PRO_SCR_FS_POLL_MS            10u
+/* No new write after this time, in 10 ms ticks: the menus stand still until the file is closed. */
+#define PRO_SCR_LIMIT                 500u
+
+#ifdef PRO_FEATURE_TESTS
+/* The HIL build also keeps the private movie allocation rehearsal in RAM.
+ * Write two 1024-pixel rows per batch. A full-width row must always fit. */
+#define PRO_SCR_CHUNK_BYTES           6144u
+#else
+#define PRO_SCR_CHUNK_BYTES           12288u
+#endif
+_Static_assert(3u * PRO_SCR_MAX_W + 3u <= PRO_SCR_CHUNK_BYTES, "BMP row exceeds buffer");
+
+static u8  s_scr_chunk_buf[PRO_SCR_CHUNK_BYTES];
+static u16 s_scr_next_idx;
+static volatile u32 s_scr_busy;
+
+static inline void scr_put_le16(u8 *p, u32 v) {
+    p[0] = (u8)(v & 0xFFu);
+    p[1] = (u8)((v >> 8) & 0xFFu);
+}
+
+static inline void scr_put_le32(u8 *p, u32 v) {
+    p[0] = (u8)(v & 0xFFu);
+    p[1] = (u8)((v >> 8) & 0xFFu);
+    p[2] = (u8)((v >> 16) & 0xFFu);
+    p[3] = (u8)((v >> 24) & 0xFFu);
+}
+
+static inline u8 scr_clamp_u8(i32 v) {
+    if (v < 0) return 0u;
+    if (v > 255) return 255u;
+    return (u8)v;
+}
+
+static inline u8 scr_blend_u8(u32 fg, u32 bg, u32 a) {
+    if (a == 255u) return (u8)fg;
+    if (a == 0u) return (u8)bg;
+    return (u8)((fg * a + bg * (255u - a) + 127u) / 255u);
+}
+
+static void scr_clean_dcache(const void *ptr, u32 len) {
+#if defined(__arm__) && !defined(PRO_FN_HOST_TEST)
+    if (!ptr || len == 0u) return;
+    u32 sctlr;
+    __asm__ volatile("mrc p15, 0, %0, c1, c0, 0" : "=r"(sctlr));
+    if ((sctlr & 0x4u) == 0u) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        return;
+    }
+    u32 start = (u32)(uintptr_t)ptr;
+    u32 cur = start & ~63u;
+    u32 end = start + len;
+    if (end < start) end = 0xFFFFFFFFu;
+    __asm__ volatile("dmb sy" ::: "memory");
+    while (cur < end) {
+        __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" :: "r"(cur) : "memory");
+        if (cur >= 0xFFFFFFC0u) break;
+        cur += 64u;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    (void)ptr;
+    (void)len;
+#endif
+}
+
+void gfx_pro_screenshot_format_path(u32 idx, char out[16]) {
+    if (!out) return;
+    if (idx < 1u || idx > PRO_SCR_MAX_INDEX) idx = 1u;
+    /* "A:\SCR_0001.BMP\0" (15 chars + NUL) */
+    out[0]  = 'A';
+    out[1]  = ':';
+    out[2]  = '\\';
+    out[3]  = 'S';
+    out[4]  = 'C';
+    out[5]  = 'R';
+    out[6]  = '_';
+    out[7]  = (char)('0' + ((idx / 1000u) % 10u));
+    out[8]  = (char)('0' + ((idx / 100u) % 10u));
+    out[9]  = (char)('0' + ((idx / 10u) % 10u));
+    out[10] = (char)('0' + (idx % 10u));
+    out[11] = '.';
+    out[12] = 'B';
+    out[13] = 'M';
+    out[14] = 'P';
+    out[15] = '\0';
+}
+
+static void scr_build_bmp_header(u8 hdr[54], u32 w, u32 h, u32 row_bytes) {
+    fbs_memclr(hdr, 54u);
+    u32 img_bytes = row_bytes * h;
+    u32 file_bytes = 54u + img_bytes;
+    /* BITMAPFILEHEADER (14 B) */
+    hdr[0] = 'B';
+    hdr[1] = 'M';
+    scr_put_le32(hdr + 2, file_bytes);
+    scr_put_le32(hdr + 10, 54u);
+    /* BITMAPINFOHEADER (40 B, bottom-up 24-bit BI_RGB) */
+    scr_put_le32(hdr + 14, 40u);
+    scr_put_le32(hdr + 18, w);
+    scr_put_le32(hdr + 22, h);
+    scr_put_le16(hdr + 26, 1u);
+    scr_put_le16(hdr + 28, 24u);
+    scr_put_le32(hdr + 30, 0u);
+    scr_put_le32(hdr + 34, img_bytes);
+}
+
+static void scr_fill_row_bgr(const ProScreenshotPlane *src, u32 y, u8 *dst_bgr, u32 row_bytes) {
+    const u32 w = src->osd_w;
+    const u32 *osd_row = src->osd_abgr + y * src->osd_stride_px;
+    const u8 *vid_row = (const u8 *)0;
+    u32 vid_w = 0u;
+    if (src->vid_active && src->vid_yycbcr &&
+        src->vid_w >= 16u && src->vid_h >= 16u &&
+        src->vid_stride_bytes >= src->vid_w * 2u) {
+        u32 vy = (y * src->vid_h) / src->osd_h;
+        if (vy >= src->vid_h) vy = src->vid_h - 1u;
+        vid_row = src->vid_yycbcr + vy * src->vid_stride_bytes;
+        vid_w = src->vid_w;
+    }
+
+    for (u32 x = 0u; x < w; x++) {
+        /* XP4 ABGR8888: byte0=A, byte1=B, byte2=G, byte3=R */
+        u32 px = osd_row[x];
+        u32 a = px & 0xFFu;
+        u32 b = (px >> 8) & 0xFFu;
+        u32 g = (px >> 16) & 0xFFu;
+        u32 r = (px >> 24) & 0xFFu;
+
+        u32 vr = 0u, vg = 0u, vb = 0u;
+        if (vid_row && a < 255u) {
+            u32 vx = (x * vid_w) / w;
+            if (vx >= vid_w) vx = vid_w - 1u;
+            /* Native XP4 YyCbCr422 pair: [Y0, Y1, Cb, Cr] */
+            const u8 *pair = vid_row + ((vx & ~1u) * 2u);
+            i32 yy = (i32)pair[vx & 1u];
+            i32 cb = (i32)pair[2] - 128;
+            i32 cr = (i32)pair[3] - 128;
+            vr = (u32)scr_clamp_u8(yy + ((179 * cr + 64) >> 7));
+            vg = (u32)scr_clamp_u8(yy + ((-44 * cb - 91 * cr + 64) >> 7));
+            vb = (u32)scr_clamp_u8(yy + ((227 * cb + 64) >> 7));
+        }
+
+        u32 off = x * 3u;
+        dst_bgr[off + 0u] = scr_blend_u8(b, vb, a);
+        dst_bgr[off + 1u] = scr_blend_u8(g, vg, a);
+        dst_bgr[off + 2u] = scr_blend_u8(r, vr, a);
+    }
+
+    for (u32 p = w * 3u; p < row_bytes; p++) {
+        dst_bgr[p] = 0u;
+    }
+}
+
+u32 gfx_pro_screenshot_write_bmp(
+    const ProScreenshotPlane *src,
+    const char *path,
+    const ProScreenshotFsOps *fs
+) {
+    if (!src || !src->osd_abgr || !path || !fs ||
+        !fs->open_fn || !fs->write_fn || !fs->close_fn) {
+        return 0u;
+    }
+    if (src->osd_w < 16u || src->osd_w > PRO_SCR_MAX_W ||
+        src->osd_h < 16u || src->osd_h > PRO_SCR_MAX_H ||
+        src->osd_stride_px < src->osd_w) {
+        return 0u;
+    }
+    u32 row_bytes = (src->osd_w * 3u + 3u) & ~3u;
+    if (row_bytes > PRO_SCR_CHUNK_BYTES) {
+        return 0u;
+    }
+
+    u32 fh = fs->open_fn(path, PRO_SCR_FS_MODE_CREATE_WRITE);
+    if (fh == 0u) {
+        return 0u;
+    }
+
+    u32 ok = 1u;
+    u8 *buf = s_scr_chunk_buf;
+    u32 buf_bytes = PRO_SCR_CHUNK_BYTES;
+    if (fs->buf && fs->buf_bytes > PRO_SCR_CHUNK_BYTES) { buf = fs->buf; buf_bytes = fs->buf_bytes; }
+    scr_build_bmp_header(buf, src->osd_w, src->osd_h, row_bytes);
+    scr_clean_dcache(buf, 54u);
+    if (fs->write_fn(fh, 54u, buf) != 0) {
+        ok = 0u;
+    }
+
+    /* Stream bottom-up scanlines (y = H-1 .. 0), as many as fit */
+    u32 rows_per_chunk = buf_bytes / row_bytes;
+    if (rows_per_chunk == 0u) rows_per_chunk = 1u;
+    u32 y_rem = src->osd_h;
+    while (ok && y_rem > 0u) {
+        u32 batch = (y_rem < rows_per_chunk) ? y_rem : rows_per_chunk;
+        u32 chunk_len = 0u;
+        for (u32 i = 0u; i < batch; i++) {
+            u32 src_y = y_rem - 1u - i;
+            scr_fill_row_bgr(src, src_y, buf + chunk_len, row_bytes);
+            chunk_len += row_bytes;
+        }
+        scr_clean_dcache(buf, chunk_len);
+        if (fs->write_fn(fh, chunk_len, buf) != 0) {
+            ok = 0u;
+            break;
+        }
+        y_rem -= batch;
+    }
+
+    if (fs->close_fn(fh) != 0) {
+        ok = 0u;
+    }
+    return ok;
+}
+
+u32 gfx_pro_scr_drive_ready_eval(u32 mount_state, i32 slot_idx, u32 vtable_ptr) {
+    if (mount_state != PRO_SCR_FS_MOUNTED_READY) return 0u;
+    if (slot_idx != 0 && slot_idx != 1) return 0u;
+    if (vtable_ptr == 0u) return 0u;
+    return 1u;
+}
+
+#if defined(__arm__) && !defined(PRO_FN_HOST_TEST)
+typedef void (*scr_fs_cb_t)(i32 status, u32 aux);
+static volatile u8  s_scr_fs_done;
+static volatile i32 s_scr_fs_status;
+/* As in the LUT reader: a call that timed out can still be answered later, and nothing
+ * is known that cancels it. Its answer would then count for the next call. So after a
+ * time-out nothing more is opened or written, and path and buffer are not used again.
+ * The close is still sent: the card may answer late, and then the file is not left open. */
+static u32 s_scr_fs_retired;
+static char s_scr_path[16];
+static u32 s_scr_start;
+
+/* P0 safety pre-check: stock fs_open (0x012B30B4) infinite-loops at 0x012B318C
+ * (`b .`) if the drive slot is unmounted (-1). Always gate with 0x012B2664 == 4
+ * AND verify slot_map / vtable pointers before invoking fs_open! */
+static u32 scr_fw_drive_ready(u32 drive_char) {
+    if (drive_char != (u32)'A' && drive_char != (u32)'B') {
+        return 0u;
+    }
+    u32 mount_state = ((u32 (*)(u32))PRO_SCR_FW_FS_MOUNT_STATE)(drive_char);
+    i32 slot_idx = *(volatile const i32 *)(PRO_SCR_FS_SLOT_MAP_ADDR + (drive_char - (u32)'A') * 4u);
+    u32 vtable_ptr = (slot_idx == 0 || slot_idx == 1)
+        ? *(volatile const u32 *)(PRO_SCR_FS_VTABLE_TBL_ADDR + (u32)slot_idx * 4u)
+        : 0u;
+    return gfx_pro_scr_drive_ready_eval(mount_state, slot_idx, vtable_ptr);
+}
+
+static void scr_fs_cb(i32 status, u32 aux __attribute__((unused))) {
+    s_scr_fs_status = status;
+    __asm__ volatile("dmb sy" ::: "memory");
+    s_scr_fs_done = 1u;
+}
+
+static i32 scr_fs_wait(void) {
+    void (*sleep_ms)(u32) = (void (*)(u32))PRO_SCR_FW_SLEEP_MS;
+    for (u32 t = 0u; t < PRO_SCR_FS_POLL_MAX; t++) {
+        if (s_scr_fs_done != 0u) {
+            __asm__ volatile("dmb sy" ::: "memory");
+            return s_scr_fs_status;
+        }
+        sleep_ms(PRO_SCR_FS_POLL_MS);
+    }
+    s_scr_fs_retired = 1u;
+    g_pro_card_stuck = 1u;
+    return -1;
+}
+
+static u32 scr_fw_open(const char *path, u32 mode) {
+    if (s_scr_fs_retired || !path || !scr_fw_drive_ready((u32)(u8)path[0])) {
+        return 0u; /* Fail-closed before fs_open: avoids 0x012B318C hang! */
+    }
+    /* Call the card driver itself. Stock's wrapper 0x012B30B4 treats every file opened for
+     * writing as a photo: outside DCIM it sets the last file number to 0 (0x012A52DC). It
+     * hands on the driver's file handle as it is. */
+    i32 slot = *(volatile const i32 *)(PRO_SCR_FS_SLOT_MAP_ADDR + ((u32)(u8)path[0] - (u32)'A') * 4u);
+    u32 driver = *(volatile const u32 *)(PRO_SCR_FS_VTABLE_TBL_ADDR + (u32)slot * 4u);
+    u32 (*fw_open)(scr_fs_cb_t, const char *, u32) =
+        *(u32 (*const *)(scr_fs_cb_t, const char *, u32))(uintptr_t)(driver + PRO_SCR_FS_DRIVER_OPEN);
+    if (!pro_card_take()) return 0u;                       /* another file of ours is open */
+    s_scr_fs_done = 0u;
+    s_scr_fs_status = -1;
+    __asm__ volatile("dmb sy" ::: "memory");
+    u32 fh = fw_open(scr_fs_cb, path, mode);
+    i32 rc = scr_fs_wait();
+    if (rc != 0 || fh == 0u) {
+        if (rc == 0) g_pro_card_stuck = 1u;                /* open, but nobody can close it */
+        else if (!s_scr_fs_retired) pro_card_give();
+        return 0u;
+    }
+    return fh;
+}
+
+static u32 scr_ticks(void) { return *(volatile const u32 *)0x0005C104u; }
+
+static i32 scr_fw_write(u32 fh, u32 len, const void *buf) {
+    /* Too late: no call is made, so the file can still be closed. */
+    if (s_scr_fs_retired || scr_ticks() - s_scr_start > PRO_SCR_LIMIT) return -1;
+    i32 (*fw_write)(scr_fs_cb_t, u32, u32, const void *) =
+        (i32 (*)(scr_fs_cb_t, u32, u32, const void *))PRO_SCR_FW_FS_WRITE;
+    s_scr_fs_done = 0u;
+    s_scr_fs_status = -1;
+    __asm__ volatile("dmb sy" ::: "memory");
+    (void)fw_write(scr_fs_cb, fh, len, buf);
+    return scr_fs_wait();
+}
+
+static i32 scr_fw_close(u32 fh) {
+    i32 (*fw_close)(scr_fs_cb_t, u32, u32, u32) =
+        (i32 (*)(scr_fs_cb_t, u32, u32, u32))PRO_SCR_FW_FS_CLOSE;
+    s_scr_fs_done = 0u;
+    s_scr_fs_status = -1;
+    __asm__ volatile("dmb sy" ::: "memory");
+    (void)fw_close(scr_fs_cb, fh, 0u, 0u);
+    i32 rc = scr_fs_wait();
+    if (rc == 0 && !s_scr_fs_retired) pro_card_give();
+    else g_pro_card_stuck = 1u;                            /* the file may still be open */
+    return rc;
+}
+
+static u32 scr_valid_sdram_span(u32 hi, u32 lo, u32 align_mask, u32 bytes) {
+    if (hi != 0u || (lo & align_mask) != 0u) return 0u;
+    if (lo < PRO_SCR_SDRAM_MIN || bytes == 0u) return 0u;
+    u64 end = (u64)lo + (u64)bytes;
+    return (end <= (u64)PRO_SCR_SDRAM_MAX) ? 1u : 0u;
+}
+#endif
+
+u32 gfx_pro_screenshot_to_sd(void) {
+#if defined(__arm__) && !defined(PRO_FN_HOST_TEST)
+    if (!pro_card_free() || !scr_fw_drive_ready((u32)'A')) {
+        return 0u; /* Slot 1 empty/unmounted: fail-closed before fs_open! */
+    }
+    if (__atomic_exchange_n(&s_scr_busy, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        return 0u;
+    }
+
+    u32 ok = 0u;
+    volatile u32 *lcdc1 = (volatile u32 *)PRO_SCR_LCDC1_BASE;
+    u32 layer_en = lcdc1[PRO_SCR_LCDC_LAYER_EN];
+    if ((layer_en & 0x1000u) != 0u) {
+        u32 pic_hi     = lcdc1[PRO_SCR_LCDC_PIC_HI];
+        u32 pic_lo     = lcdc1[PRO_SCR_LCDC_PIC_LO];
+        u32 pic_stride = lcdc1[PRO_SCR_LCDC_PIC_PITCH] & 0xFFFu;
+        u32 pic_sz     = lcdc1[PRO_SCR_LCDC_PIC_SZ];
+        u32 pic_w      = pic_sz & 0xFFFu;
+        u32 pic_h      = (pic_sz >> 16) & 0xFFFu;
+
+        if (pic_w >= 16u && pic_w <= PRO_SCR_MAX_W &&
+            pic_h >= 16u && pic_h <= PRO_SCR_MAX_H &&
+            pic_stride >= pic_w &&
+            scr_valid_sdram_span(pic_hi, pic_lo, 3u, pic_stride * pic_h * 4u)) {
+            ProScreenshotPlane plane;
+            fbs_memclr(&plane, (u32)sizeof(plane));
+            plane.osd_abgr      = (const u32 *)(uintptr_t)pic_lo;
+            plane.osd_w         = pic_w;
+            plane.osd_h         = pic_h;
+            plane.osd_stride_px = pic_stride;
+
+            if ((layer_en & 0x10u) != 0u) {
+                u32 vid_hi     = lcdc1[PRO_SCR_LCDC_VID_HI];
+                u32 vid_lo     = lcdc1[PRO_SCR_LCDC_VID_LO];
+                u32 vid_stride = (lcdc1[PRO_SCR_LCDC_VID_PITCH] & 0xFFFu) * 8u;
+                u32 vid_sz     = lcdc1[PRO_SCR_LCDC_VID_SZ];
+                u32 vid_w      = vid_sz & 0xFFFu;
+                u32 vid_h      = (vid_sz >> 16) & 0xFFFu;
+                if (vid_w >= 16u && vid_w <= PRO_SCR_MAX_VID_W &&
+                    vid_h >= 16u && vid_h <= PRO_SCR_MAX_VID_H &&
+                    vid_stride >= vid_w * 2u &&
+                    scr_valid_sdram_span(vid_hi, vid_lo, 7u, vid_stride * vid_h)) {
+                    plane.vid_yycbcr       = (const u8 *)(uintptr_t)vid_lo;
+                    plane.vid_w            = vid_w;
+                    plane.vid_h            = vid_h;
+                    plane.vid_stride_bytes = vid_stride;
+                    plane.vid_active       = 1u;
+                }
+            }
+
+            u32 idx = (u32)s_scr_next_idx;
+            if (idx < 1u || idx > PRO_SCR_MAX_INDEX) idx = 1u;
+            gfx_pro_screenshot_format_path(idx, s_scr_path);
+
+            ProScreenshotFsOps fs;
+            fs.open_fn     = scr_fw_open;
+            fs.write_fn    = scr_fw_write;
+            fs.close_fn    = scr_fw_close;
+            fs.sleep_ms_fn = (void (*)(u32))PRO_SCR_FW_SLEEP_MS;
+            /* Larger pieces need memory from the shared service, which has no call for it yet. */
+            fs.buf         = (u8 *)0;
+            fs.buf_bytes   = 0u;
+            s_scr_start    = scr_ticks();
+
+            __asm__ volatile("dmb sy" ::: "memory");
+            ok = gfx_pro_screenshot_write_bmp(&plane, s_scr_path, &fs);
+            if (ok != 0u) {
+                s_scr_next_idx = (u16)((idx >= PRO_SCR_MAX_INDEX) ? 1u : (idx + 1u));
+            }
+        }
+    }
+
+    __atomic_store_n(&s_scr_busy, 0u, __ATOMIC_RELEASE);
+    return ok;
+#else
+    (void)s_scr_next_idx;
+    (void)s_scr_busy;
+    return 0u;
+#endif
+}
+
+/* Native shortcut option -> action ID. The active slot, never the stock
+ * function number, identifies the button at this dispatch site. */
+static u32 fn1_action(u32 menu_val, u32 slot) {
+    if (slot != PRO_FN_SCREENSHOT_DEFAULT_SLOT) return 0u;
+    switch (menu_val) {
+        case PRO_SCR_MENU_SCREENSHOT_FN: return PRO_FN_ID_SCREENSHOT;
+        case PRO_SCR_MENU_THEME: return PRO_FN_ID_GLASS_EFFECT;
+        case PRO_SCR_MENU_STARLIGHT: return PRO_FN_ID_STARLIGHT_MODE;
+        case PRO_SCR_MENU_SURROUND: return PRO_FN_ID_SURROUND_VIEW;
+        default: return 0u;
+    }
+}
+
 u32 gfx_pro_fn_tramp_eval_state(
     ProFnState *st,
-    u32 menu_enabled,
+    u32 menu_val,
     u32 btn_slot,
     u32 stock_func_id,
     ProFnDispatchResult *out
 ) {
-    if (out) fbs_memclr(out, (u32)sizeof(*out));
-    if (!st || menu_enabled == 0u) return 0u;
-    u32 eff_id = gfx_pro_fn_get_binding(st, btn_slot, stock_func_id);
-    return gfx_pro_fn_dispatch_high_only(st, eff_id, out);
+    (void)stock_func_id;
+    return gfx_pro_fn_dispatch(st, fn1_action(menu_val, btn_slot), out);
 }
+
+#if defined(__arm__) || defined(PRO_FN_HOST_TEST)
+/* Read the current native selection on every press. This keeps manual menu
+ * edits and slot changes authoritative without maintaining a second state. */
+static u32 fn1_handle(u32 slot, u32 (*screenshot)(void)) {
+    if (slot != PRO_FN_SCREENSHOT_DEFAULT_SLOT) return 0u;
+    u32 action = fn1_action(gfx_pro_native_menus_get_val(PRO_MENU_PRO_FN_SHORTCUTS), slot);
+    u32 id;
+    switch (action) {
+        case PRO_FN_ID_SCREENSHOT:
+            if (!FN_BOX_SHOWN()) {   /* never with our own box in the picture */
+                u32 saved = screenshot() != 0u;
+                FN_SAY(0u, saved);
+                (void)saved;
+            }
+            return 1u; /* A missing card must not trigger a second stock action. */
+        case PRO_FN_ID_GLASS_EFFECT:   id = PRO_MENU_GLASS_EFFECT; break;
+        case PRO_FN_ID_STARLIGHT_MODE: id = PRO_MENU_STARLIGHT_MODE; break;
+        case PRO_FN_ID_SURROUND_VIEW:  id = PRO_MENU_SURROUND_VIEW; break;
+        default: return 0u;
+    }
+    u32 count = id == PRO_MENU_SURROUND_VIEW ? FN_SURROUND_COUNT : 2u;
+    u32 current = gfx_pro_native_menus_get_val(id);
+    if (current >= count) return 0u;
+    u32 next = current + 1u == count ? 0u : current + 1u;
+    if (!gfx_pro_hook_menu_commit((u16)(PRO_DGRP_BASE + id), next)) return 0u;
+    /* A choice can be refused, so say only what was really saved. */
+    if (gfx_pro_native_menus_get_val(id) == next) FN_SAY(id, next);
+    return 1u;
+}
+#endif
 
 #if defined(__arm__) && !defined(PRO_FN_HOST_TEST)
-/* Slot-local .bss: 0-byte .pro_shared_state shift! */
-static ProFnState g_pro_fn_live_state;
-
-/* Weak default keeps standalone object clean; strong pro_native_menus.c overrides. */
-__attribute__((weak)) u32 gfx_pro_native_menus_get_val(u32 menu_id) {
-    (void)menu_id;
-    return 0u;
-}
-
 __attribute__((naked)) static u32 stock_fn_dispatch_replay(u32 evt_ctx __attribute__((unused))) {
     __asm__ volatile(
         "push {r4, r5, r11, lr}\n\t"
@@ -1359,15 +1794,13 @@ __attribute__((naked)) static u32 stock_fn_dispatch_replay(u32 evt_ctx __attribu
     );
 }
 
+extern void gfx_pro_assist_refresh(void);
+
 /* Hook @ 0x020DEBC8 (exp_orig = 0xE92D4830) */
 __attribute__((used)) u32 gfx_pro_tramp_fn_dispatch(u32 evt_ctx) {
-    if (gfx_pro_native_menus_get_val(PRO_MENU_ID_PRO_FN_SHORTCUTS) == 0u) {
-        return stock_fn_dispatch_replay(evt_ctx);
-    }
-    u32 slot = (u32)(*(volatile u8 *)PRO_FN_ACTIVE_SLOT_ADDR);
-    u32 stock_func_id = ((u32 (*)(u32))GFX_FN_GET_ASSIGNED_ADDR)(slot) & 0xFFu;
-    ProFnDispatchResult res;
-    if (gfx_pro_fn_tramp_eval_state(&g_pro_fn_live_state, 1u, slot, stock_func_id, &res) != 0u) {
+    u32 slot = *(volatile const u8 *)PRO_FN_ACTIVE_SLOT_ADDR;
+    if (fn1_handle(slot, gfx_pro_screenshot_to_sd)) {
+        gfx_pro_assist_refresh();
         return 0u; /* Matches stock 0x020E0BE4 handled return value */
     }
     return stock_fn_dispatch_replay(evt_ctx);

@@ -2,7 +2,7 @@
  * GFX100S 2.13 Live RTOS Integration & Zero-Human A/B Live-Swap Trampolines
  * (`pro_rtos_trampolines.S`, v9.1 — Real-Silicon Locked A/B ABI)
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * MEMORY SECTIONS (100% real-silicon verified native FULL_RW, XN=0, WBWA, S=1):
  *   1. `.pro_trampolines`  @ 0x00898000..0x00898FFF (4096 B, immutable after boot):
@@ -27,7 +27,7 @@
  *      - gfx_pro_imm_patch_ro_word_cb (DACR=0xFFFFFFFF-guarded single 32-bit atomic STR for live
  *        ALL_RO hook installation, strictly blocking flash/BKUP/identity_checks/immutable spans!)
  *   5. `.text.trampolines` (in active Slot A 0x00E80000 or Slot B 0x00F80000 / legacy 0x00860000):
- *      - gfx_pro_lcdc1_commit_trampoline (2-insn LCDC1 commit wrapper)
+ *      - gfx_pro_lcdc1_commit_trampoline (LCDC1 commit wrapper)
  *
  * Strictly pure ARMv7 integer + CP15 (excluding the 4 legacy unhooked tx_*_d32 stubs):
  * ZERO NEON (0xF2/F3/F4), ZERO D16..D31, ZERO *UND*, ZERO div64.
@@ -836,9 +836,18 @@ g_pro_ab_icon_descs:
  * ============================================================================ */
 .section .text.trampolines, "ax", %progbits
 
-/* 2-instruction trampoline: inlines 0x0005af90 (`str r1, [r0]; bx lr`) + direct tail-call! */
+/* Issue the displaced 0x0005af90 store exactly once. The interrupted stack
+ * can be word aligned. In that case saving LR supplies the one extra word
+ * required at the C boundary and restores the exact incoming SP on return. */
 .global gfx_pro_lcdc1_commit_trampoline
 .type gfx_pro_lcdc1_commit_trampoline, %function
 gfx_pro_lcdc1_commit_trampoline:
     str   r1, [r0]
-    b     gfx_pro_osd_hook_from_lcdc1
+    tst   sp, #4
+    beq   gfx_pro_osd_hook_from_lcdc1
+    mov   r0, sp
+    push  {lr}
+    bl    gfx_pro_guard_lcdc1_realign
+    bl    gfx_pro_osd_hook_from_lcdc1
+    pop   {lr}
+    bx    lr

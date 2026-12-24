@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef GFX100S_PRO_PLAYBACK_FS_ACCEL_H
 #define GFX100S_PRO_PLAYBACK_FS_ACCEL_H
 
@@ -17,8 +18,10 @@
  *   - 0x1_2F70_0000 .. 0x1_2FB2_0000 (  4.125 MiB): Dual-slot 1 MiB FAT + 1 MiB Dir FS pools
  *   - 0x1_2FB2_0000 .. 0x1_3000_0000 (  4.875 MiB): Sidecar AF metadata & alignment headroom
  *
- * Leaves 0x1_3000_0000 .. 0x1_6000_0000 (768 MiB) completely free for Pre-Shot ES Ring
- * and stays strictly below stock still/movie (0x1_6B00_0000) & JPEG (0x1_B000_0000) pools.
+ * PLAN ONLY, DO NOT USE: none of this memory is free. In still pool mode 0 (Live View, capture and
+ * Playback) stock frame pools lie in 0x1_0000_0000 .. 0x1_7084_2C00, and movies use 0x1_0100_0000 up.
+ * Nothing calls gfx_pro_pb_cache_init, so no address here is ever written. A real cache must borrow
+ * from the stock still pool (0x02293644 with no_wait) and do without when that refuses.
  */
 
 /* ============================================================================
@@ -104,6 +107,12 @@ enum {
 #define FUJI_MN_TAG_FACE_ELEMENT_SEL    0x4282u /* UNDEF[8]: selected face/eye index/box */
 
 #define PRO_PB_MAX_FACE_BOXES           16u
+
+/* Tags of up to four letters beside the frames, for a screen W wide (pro_overlay_text.h),
+ * and the room around a frame that they and its dark edge can touch. */
+#define PRO_PB_TAG_H(W)      (9 * pro_text_dot(W))
+#define PRO_PB_TAG_ROOM_X(W) (27 * pro_text_dot(W))
+#define PRO_PB_TAG_ROOM_Y(W) (PRO_PB_TAG_H(W) + 6)
 
 /* ============================================================================
  * 2. Safe FS Cache Expansion Descriptor
@@ -197,7 +206,7 @@ typedef struct {
     u32 crop_w;      /* Displayed source-image crop W (0 => full oriented img W) */
     u32 crop_h;      /* Displayed source-image crop H (0 => full oriented img H) */
     u8  display_mode;/* PRO_PB_FOCUS_OFF / AF_ONLY / AF_FACE_EYE */
-    u8  af_color_green; /* 0 = PRO Red (default), 1 = Green */
+    u8  unused1; /* was the frame colour */
     u8  show_badge;  /* 1 = draw subtle "AF" / "EYE" micro-label next to box */
     u8  reserved;
 } ProPbViewport;

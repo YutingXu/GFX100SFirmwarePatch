@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S 2.13 Stock UI / OSD / FDL Leaf Accelerators (Strictly D0..D15 Safe!)
  *

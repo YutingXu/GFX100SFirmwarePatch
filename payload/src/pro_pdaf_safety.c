@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S Pro Firmware Suite — Core 3 PDAF Curve Safety Guard
  *
@@ -92,6 +93,24 @@ uint32_t gfx_pro_pdaf_curve_check(uint32_t r0_cfg,
 
 #if defined(__arm__)
 /*
+ * Stock 2.13 advances r4 by 0x198 bytes per row (0x0254A874). The scan
+ * takes a word count in r5 and looks one sample ahead at 0x0254A818.
+ * Skip an invalid row via the stock next-row path, without consuming
+ * neighboring data or changing the producer's count. On valid input replay
+ * the displaced CMP for the following BLS. r12 and lr are both live.
+ */
+__attribute__((naked)) void gfx_pro_tramp_pdaf_row_guard(void) {
+    __asm__ volatile(
+        "cmp   r5, #102\n"
+        "ldrhi pc, 1f\n"
+        "cmp   r5, #1\n"
+        "ldr   pc, 2f\n"
+        "1: .word 0x0254a874\n"
+        "2: .word 0x0254a8b8\n"
+    );
+}
+
+/*
  * Hook @ 0x0254650C (`exp_orig = 0xE92D4FF0`, `push {r4-r11, lr}`).
  * Both stock callers (`0x02548CD0`, `0x025490B8`) ignore `r0` and do not keep
  * live values in `r12` across the `bl`, so `aapcs_sym_order` is safe.
@@ -113,4 +132,5 @@ __attribute__((naked)) void gfx_pro_tramp_pdaf_curve_guard(void) {
 }
 #else
 void gfx_pro_tramp_pdaf_curve_guard(void) {}
+void gfx_pro_tramp_pdaf_row_guard(void) {}
 #endif

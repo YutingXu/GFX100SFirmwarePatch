@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S Pro Firmware Suite — Core 3 PDAF Curve Safety Guard
  *
@@ -70,6 +71,9 @@ uint32_t gfx_pro_pdaf_curve_check(uint32_t r0_cfg,
  * (`exp_orig = 0xE92D4FF0`, branch hook, `is_bl = False`).
  */
 void gfx_pro_tramp_pdaf_curve_guard(void);
+
+/* Independent 2.13 row scan. Its 0x198-byte stride holds 102 words. */
+void gfx_pro_tramp_pdaf_row_guard(void);
 
 #ifdef __cplusplus
 }

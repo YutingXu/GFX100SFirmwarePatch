@@ -2,7 +2,7 @@
  * GFX100S 2.13 — HW 4:2:2 MJPEG (0xFFFA0000) & Internal 12-bit 12b RAW DNG /
  * 10-bit Lossless RAW Video Recording Bridge (`pro_raw_mjpeg_rec.c`)
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  */
 
 #include "pro_raw_mjpeg_rec.h"

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "pro_stock_cdaf_eye5_neon.h"
 
 #if defined(__arm__) && defined(__clang__)
@@ -480,27 +481,13 @@ static inline i64 fast_slope_1000(u32 v_a, u32 v_b, i32 p_a, i32 p_b) {
     return neg ? -(i64)q : (i64)q;
 }
 
-/* Real-silicon VFPv4-D16 fast natural logarithm ln(u32) (accurate to < 2e-7, 0 LUTs, 0 NEON!) */
-static inline float vfp_fast_ln_u32(u32 v) {
-    if (v == 0u) {
-        return 0.0f;
-    }
-    float xf = (float)v;
-    u32 bits;
-    __builtin_memcpy(&bits, &xf, 4);
-    i32 e = (i32)((bits >> 23) & 0xFFu) - 127;
-    u32 mb = (bits & 0x007FFFFFu) | 0x3F800000u;
-    float m;
-    __builtin_memcpy(&m, &mb, 4);
-    if (m > 1.41421356f) {
-        m *= 0.5f;
-        e += 1;
-    }
-    float t = (m - 1.0f) / (m + 1.0f);
-    float t2 = t * t;
-    float p = 1.0f + t2 * (0.333333343f + t2 * (0.2f + t2 * 0.142857149f));
-    return 2.0f * t * p + (float)e * 0.693147182f;
-}
+/* The peak position must be stock's own number, so this is stock's arithmetic step by step (0x02476AF0..0x02476E18):
+ * its logarithm, positions as they are, doubles, and no fused multiply-add. */
+#ifdef GFX_HOST_BUILD
+#define FW_LN(x) __builtin_log(x)
+#else
+#define FW_LN(x) (((double (*)(double))0x0238FBD8u)(x))
+#endif
 
 i16 gfx_cdaf_gauss_peak_fit_neon(
     const i32 *pos_arr,
@@ -509,44 +496,24 @@ i16 gfx_cdaf_gauss_peak_fit_neon(
     u32 count,
     i32 peak_idx
 ) {
-    i32 x_ref = pos_arr[peak_idx];
-    float s1_f = 0.0f, s2_f = 0.0f, s3_f = 0.0f, s4_f = 0.0f;
-    float sy_f = 0.0f, sxy_f = 0.0f, sx2y_f = 0.0f;
-
-    /* VFPv4-D16 single-precision moment accumulation (s0..s31 only, 0 NEON, 0 D16..D31!) */
+#pragma clang fp contract(off)
+    double s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, sy = 0.0, sxy = 0.0, sx2y = 0.0;
     for (u32 i = 0u; i < count; i++) {
-        float dx = (float)(pos_arr[start_idx + i] - x_ref);
-        float dx2 = dx * dx;
-        float y = vfp_fast_ln_u32(val_arr[start_idx + i]);
-        s1_f   += dx;
-        s2_f   += dx2;
-        s3_f   += dx * dx2;
-        s4_f   += dx2 * dx2;
-        sy_f   += y;
-        sxy_f  += dx * y;
-        sx2y_f += dx2 * y;
+        const double x = (double)pos_arr[start_idx + i], x2 = x * x, x3 = x * x2, x4 = x2 * x2;
+        const u32 v = val_arr[start_idx + i];
+        const double y = v ? FW_LN((double)v) : 0.0;
+        s4 += x4; s3 += x3; s2 += x2; s1 += x;
+        sx2y += x2 * y; sxy += x * y; sy += y;
     }
-
-    double s1 = (double)s1_f, s2 = (double)s2_f, s3 = (double)s3_f, s4 = (double)s4_f;
-    double sy = (double)sy_f, sxy = (double)sxy_f, sx2y = (double)sx2y_f;
-
-    /* Exact translation-invariant Cramer 3x3 normal equation solve (0x02476d3c..0x02476e18) */
-    double n = (double)(i32)count;
-    double c_a2 = s1 * s1 - s2 * n;
-    double c_a1 = n * s3 - s1 * s2;
-    double c_a0 = s2 * s2 - s1 * s3;
-    double a_num = c_a1 * sxy + c_a2 * sx2y + c_a0 * sy;
-
-    /* Stock rejects |a_num| <= 1.0 (0x02476d6c..0x02476e30) */
-    if (a_num >= -1.0 && a_num <= 1.0) {
+    const double n = (double)(i32)count;
+    const double c_a2 = s2 * n - s1 * s1, c_a1 = s1 * s2 - n * s3, c_a0 = s1 * s3 - s2 * s2;
+    const double a_num = c_a1 * sxy + c_a2 * sx2y + c_a0 * sy;
+    if (a_num >= -1.0 && a_num <= 1.0) {               /* too flat for a fit */
         return (i16)pos_arr[peak_idx];
     }
-
-    double c_b1 = s2 * s2 - s4 * n;
-    double c_b0 = s1 * s4 - s2 * s3;
-    double b_num = c_b1 * sxy + c_a1 * sx2y + c_b0 * sy;
-
-    double vertex = (double)x_ref - (b_num / (2.0 * a_num));
+    const double c_b1 = s4 * n - s2 * s2, c_b0 = s2 * s3 - s1 * s4;
+    const double b_num = c_b1 * sxy + c_a1 * sx2y + c_b0 * sy;
+    const double vertex = -(b_num / (a_num + a_num));
 
     /* Clamp check against neighbor positions pos[peak-1], pos[peak+1] (0x02476dbc..0x02476e18) */
     i32 p_next = pos_arr[peak_idx + 1];
@@ -798,18 +765,10 @@ void gfx_cdaf_117zone_slope_peak_neon(
                             u32 l_min = (d_l1 < d_l0) ? d_l1 : d_l0;
                             u32 r_min = (d_r0 < d_r1) ? d_r0 : d_r1;
 
-                            u32 pass_sides = 0u;
-                            if (thr_min <= l_min) {
-                                if (r_min >= thr_min) {
-                                    pass_sides = 1u;
-                                } else if (d_r1 != 0u && thr_sum <= d_r0 + d_r1) {
-                                    pass_sides = 0u; /* matches 0x02476c2c -> r0=0 -> fail */
-                                }
-                            } else if (d_l1 != 0u && thr_sum <= d_l1 + d_l0) {
-                                if (r_min >= thr_min) {
-                                    pass_sides = 1u;
-                                }
-                            }
+                            /* Each side by its smaller step, or by both steps together (0x02476BF8, 0x02476C2C). */
+                            const u32 left = l_min >= thr_min || (d_l1 != 0u && thr_sum <= d_l1 + d_l0);
+                            const u32 right = r_min >= thr_min || (d_r1 != 0u && thr_sum <= d_r0 + d_r1);
+                            const u32 pass_sides = left && right;
 
                             if (!pass_sides) {
                                 meta[3] = 4u;
@@ -1080,8 +1039,11 @@ static PRO_D16_SAFE inline i32 d16_sdiv100(i32 x) {
  *   - Exact 64-bit path for extreme blobs; sdiv only in <1% integer-floor boundary strip! */
 static PRO_D16_SAFE inline u32 d16_density_gt2x(u32 area_a, u32 px_a,
                                                 u32 area_b, u32 px_b) {
-    if (px_a == 0u || px_b == 0u) {
-        return 0u;
+    if (px_a == 0u) {
+        return 0u;                    /* stock's sdiv by zero gives 0 */
+    }
+    if (px_b == 0u) {
+        return area_a >= px_a;        /* anything from 1 up is more than that 0 */
     }
     if (((area_a | area_b) < 32768u) && ((px_a | px_b) < 32768u)) {
         u32 lhs = area_a * px_b;
@@ -1283,13 +1245,16 @@ i32 gfx_eye5_refine_validate_neon(
     const i16 *reseg_cfg,
     u8        *blob_arr
 ) {
-    i16 score = 0;
-    u16 best_xy[2] = { 0u, 0u };
+    /* The 2.13 picker writes two scores and two (x, y) pairs. Only
+     * candidate zero is consumed here, but both need writable storage. */
+    i16 scores[2] = { 0, 0 };
+    _Alignas(4) u16 best_xy[4] = { 0u, 0u, 0u, 0u };
 
-    i32 ok = FW_EYE5_PICK_BEST(&score, best_xy, roi_info, thresh_param, blob_arr);
+    i32 ok = FW_EYE5_PICK_BEST(scores, best_xy, roi_info, thresh_param, blob_arr);
     if (ok == 0) {
         return 0;
     }
+    i16 score = scores[0];
     if (score >= 16384) {
         out_xy[0] = 0u;
         out_xy[1] = 0u;
@@ -1501,8 +1466,6 @@ static PRO_NOINLINE void tsk_face_smooth_pass1(
     }
 }
 
-extern u32 gfx_chase_subject_cnn_inject_face_list(u8 *face_list, u32 disp_w, u32 disp_h) __attribute__((weak));
-
 void gfx_tsk_face_smooth_project_neon(
     void     *ctx,
     u8       *face_list,
@@ -1510,16 +1473,6 @@ void gfx_tsk_face_smooth_project_neon(
     const u8 *face_cfg
 ) {
     u8 n_faces = face_list[0];
-    if (gfx_chase_subject_cnn_inject_face_list != (u32 (*)(u8 *, u32, u32))0) {
-        const u8 *mode_ptr = FW_FACE_MODE_PTR();
-        u32 disp_mode = mode_ptr ? (u32)(*mode_ptr) : 0u;
-        u32 disp_w = (disp_mode == 1u) ? 640u : 408u;
-        u32 disp_h = (disp_mode == 1u) ? 480u : 305u;
-        u32 injected = gfx_chase_subject_cnn_inject_face_list(face_list, disp_w, disp_h);
-        if (injected > 0u) {
-            n_faces = face_list[0];
-        }
-    }
     if (n_faces == 0u) {
         return;
     }

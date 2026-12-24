@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef GFX100S_PRO_SHUTTER_LAG_ACCEL_H
 #define GFX100S_PRO_SHUTTER_LAG_ACCEL_H
 
@@ -7,44 +8,10 @@
 extern "C" {
 #endif
 
-/* =========================================================================
- * GFX100S 2.13 Hardware-Safe Shutter Release Lag Accelerator
- *
- * Strictly integer + atomic operations (ZERO VFP/NEON, ZERO D16..D31) via
- * target("no-neon,no-d32") on ARMv7, safe in ThreadX tasks and IRQ/FIQ
- * callbacks with small stack footprint (< 192 B).
- *
- * Verified Stock 2.13 Addresses:
- *   - S1/S2 GIC 167/168 edge ISR (0 ms press debounce): 0x0123d4a8
- *   - TSK_IMGDC -> TSK_LENSDC (0x1661) serial block:    0x024caaac / 0x024db810
- *   - TSK_LENSDC serial prep -> BIS_BO_S:               0x013584a8 / 0x012393c0
- *   - IMX461 VD #1 (old LV end) & VD #2 (mode settle):  0x024dba20 / 0x024dba38
- *   - Shutter rail GPIO 44 + 5000 us busy-spin:         0x024dbe28..0x024dbe34,
- *                                                       0x024dc714..0x024dc720
- *   - IMX461 SPI4 packet builder / batch / 10x poll:    0x024f6f58 / 0x024fc10c /
- *                                                       0x0250a428 / 0x023939d8
- *   - IMX461 23-mode x 255-register ROM table:          0x028dfc4c
- *
- * HARDWARE SAFETY INVARIANTS (Verified in 2.13 Disassembly):
- *   1. IMX461 VD #2 (0x024dba38) IS PRESERVED BY DEFAULT on any LV->Still
- *      mode switch (mandatory SLVS-EC optical-black / CDS settle frame).
- *   2. 0x02393af0 (`cmp r4, #9` 10x zero-read confirm on 0xfff6c204) IS
- *      PRESERVED INTACT (< 0.5 us XP4 CS-high bus-bridge deglitch guard).
- *   3. Differential SPI4 filter is WHITELIST-ONLY: every register < 0x0100
- *      (standby, mode-select, hold, PLL, VMAX/HMAX, SHR, gain, EFCS timing)
- *      and every dynamic calibration reg (0x0A37..0x0A3B, 0x0A84..0x0A87)
- *      plus all read opcodes (0x82) are ALWAYS transmitted unconditionally.
- *   4. PASS-2 LIVE-HOOK HAZARDS (Verified in 2.13 Disassembly):
- *      - `0x023936b0` (7 callers, incl. generic `0x024fc0e0`) is a SECOND
- *        IMX461 SPI4 write path (`0x028f2000`) sharing DMA handle `0x02a5f4d4`
- *        that bypasses `0x0250a428` — NEVER hook `0x0250a428` alone!
- *      - `0x023939d8` starts async DMA directly from `r0` (`0x028f2940`) —
- *        filtering MUST be in-place (or static BSS), NEVER on the stack!
- *      - GPIO 44 is driven LOW only at `0x02208a44` (param 165 != 0, 12 ms
- *        sleep) and HIGH at `0x022087d4`, `0x024dbe2c`, `0x024dc718`.
- * ========================================================================= */
-
-/* Shutter modes matching GFX100S capture paths */
+/* Offline models only. The assumed GPIO, shutter-mode numbering, lens/IBIS
+ * overlap and sensor write filter have no production hardware bindings.
+ * The 2.13 GPIO waits were found in service and RAW averaging paths.
+ * See pro_shutter_release.c for the live recording planner hooks. */
 #define GFX_PRO_SHUTTER_MS    0u /* Mechanical Front + Rear Curtain */
 #define GFX_PRO_SHUTTER_EFCS  1u /* Electronic Front Curtain + Mechanical Rear */
 #define GFX_PRO_SHUTTER_ES    2u /* Full Electronic Shutter (no curtain/rail) */
@@ -278,25 +245,6 @@ uint32_t gfx_pro_spi4_send_filtered(GfxProImx461Shadow *sh,
                                     uint32_t work_cap,
                                     gfx_pro_stock_spi4_send_fn stock_send_fn,
                                     void *ctx);
-
-/* =========================================================================
- * 4. Verified GFX100S 2.13 Live GPIO 44 Rail BL Hooks (VD #2 Preserved!)
- *    Exhaustive scan across 0x01000000..0x02800000 confirmed ONLY 4 sites:
- *      - 0x024dbe34 (exp 0xebb939a2 -> bl 0x0132a4c4(5000)) -> rail_wait_5ms_hook
- *      - 0x024dc720 (exp 0xebb93767 -> bl 0x0132a4c4(5000)) -> rail_wait_5ms_hook
- *      - 0x022087dc (exp 0xebc48738 -> bl 0x0132a4c4(5000)) -> rail_wait_5ms_hook
- *      - 0x02208a44 (exp 0xebc47d02 -> bl 0x01327e54(44,0)) -> rail_gpio_off_hook
- * ========================================================================= */
-#define GFX_PRO_FW_GPIO_WRITE_ADDR       0x01327E54u
-#define GFX_PRO_FW_USLEEP_ADDR           0x0132A4C4u
-
-extern GfxProShutterRailState g_pro_shutter_rail;
-
-void gfx_pro_shutter_rail_wait_5ms_hook(uint32_t usec);
-void gfx_pro_shutter_rail_gpio_off_hook(uint32_t pin, uint32_t level);
-void gfx_pro_shutter_rail_s1_press_hw(uint32_t shutter_mode);
-void gfx_pro_shutter_rail_s1_release_hw(void);
-void gfx_pro_shutter_rail_tick_hw(void);
 
 #ifdef __cplusplus
 }

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "pro_stock_boot_math_turbo.h"
 
 #include <stddef.h>
@@ -727,24 +728,31 @@ void pro_lens_wake_cache_init(ProLensWakeCache *cache) {
     pro_irq_restore(irq);
 }
 
-/* ISR-safe detach invalidation (GPIO 0.11 rising edge):
- * Masks IRQs locally & bumps seq by +2 (even-preserving) so even nested/SMP
- * readers detect the invalidation and seq can NEVER be left stuck odd. */
+/* The owner serializes catalog reads and writes. A detach may interrupt
+ * it on any core, so local IRQ masking alone cannot protect the generation. */
+static uint32_t lens_generation(const ProLensWakeCache *cache) {
+    return __atomic_load_n(&cache->mount_bounce_count, __ATOMIC_ACQUIRE);
+}
+
+static void lens_clear(ProLensWakeCache *cache) {
+    __atomic_store_n(&cache->valid, 0u, __ATOMIC_RELEASE);
+}
+
 void pro_lens_wake_cache_invalidate_on_detach(ProLensWakeCache *cache) {
-    if (cache == NULL) {
-        return;
-    }
-    uint32_t irq = pro_irq_save();
-    cache->valid = 0u;
-    cache->mount_bounce_count += 1u;
-    pro_dmb_ish();
-    cache->seq += 2u;
-    pro_dmb_ish();
-    pro_irq_restore(irq);
+    if (!cache) return;
+    __atomic_fetch_add(&cache->mount_bounce_count, 1u, __ATOMIC_ACQ_REL);
+    lens_clear(cache);
+    __atomic_fetch_add(&cache->seq, 2u, __ATOMIC_RELEASE);
+}
+
+static uint32_t lens_same_id(const ProLensIdentity *a, const ProLensIdentity *b) {
+    return a->lens_id == b->lens_id && a->serial_hash == b->serial_hash &&
+           a->fw_bcd_major == b->fw_bcd_major && a->fw_bcd_minor == b->fw_bcd_minor &&
+           a->total_blocks == b->total_blocks;
 }
 
 static uint32_t pro_lens_validate_geometry(const ProLensIdentity *id, uint32_t catalog_bytes) {
-    if (id == NULL) {
+    if (!id || !id->lens_id || !id->serial_hash) {
         return 0u;
     }
     if (id->total_blocks == 0u || id->total_blocks > PRO_LENS_CATALOG_MAX_BLOCKS) {
@@ -758,56 +766,44 @@ static uint32_t pro_lens_validate_geometry(const ProLensIdentity *id, uint32_t c
     return 1u;
 }
 
-uint32_t pro_lens_wake_cache_commit(
-    ProLensWakeCache *cache,
-    const ProLensIdentity *id,
-    const uint8_t *catalog_buf,
-    uint32_t catalog_bytes,
-    uint32_t gpio_0_11_level
-) {
-    if (cache == NULL || id == NULL || catalog_buf == NULL) {
+/* Bind the CRC to the generation observed before the reload began.
+ * A detach can occur during either SPI I/O or CRC calculation. */
+static uint32_t lens_commit_generation(ProLensWakeCache *cache, const ProLensIdentity *id,
+                                       const uint8_t *buf, uint32_t bytes,
+                                       uint32_t level, uint32_t generation) {
+    lens_clear(cache);
+    if (level || !buf || !pro_lens_validate_geometry(id, bytes) ||
+        generation != lens_generation(cache)) return 0u;
+
+    uint32_t crc = pro_lens_wake_crc32(buf, bytes);
+    if (generation != lens_generation(cache)) return 0u;
+    /* An interrupted prior commit can leave an odd sequence in retained RAM.
+     * This serialized owner publishes the replacement under a fresh even seq. */
+    __atomic_fetch_or(&cache->seq, 1u, __ATOMIC_ACQ_REL);
+    cache->magic = PRO_LENS_WAKE_CACHE_MAGIC;
+    cache->version = PRO_LENS_WAKE_CACHE_VERSION;
+    cache->id = *id;
+    cache->catalog_bytes = bytes;
+    cache->catalog_crc32 = crc;
+    cache->saved_bounce_count = generation;
+    __atomic_store_n(&cache->valid, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&cache->seq, 1u, __ATOMIC_RELEASE);
+    if (generation != lens_generation(cache)) {
+        lens_clear(cache);
         return 0u;
     }
-    /* GPIO 0.11 active-low: 0 = lens seated, non-zero = detached. */
-    if (gpio_0_11_level != 0u || !pro_lens_validate_geometry(id, catalog_bytes)) {
-        cache->valid = 0u;
-        pro_dmb_ish();
-        return 0u;
-    }
+    return 1u;
+}
 
-    /* Snapshot mount_bounce_count BEFORE CRC (with IRQs enabled during CRC)
-     * so any detach ISR firing mid-download/CRC aborts the commit cleanly! */
-    uint32_t bounce_before = cache->mount_bounce_count;
-    pro_dmb_ish();
-    uint32_t crc = pro_lens_wake_crc32(catalog_buf, catalog_bytes);
-
-    /* Short IRQ-masked critical section (~15 insns) prevents detach ISR from
-     * racing with seqlock seq += 1 updates. */
-    uint32_t irq = pro_irq_save();
-    cache->seq += 1u; /* odd: writer active */
-    pro_dmb_ish();
-
-    cache->magic              = PRO_LENS_WAKE_CACHE_MAGIC;
-    cache->version            = PRO_LENS_WAKE_CACHE_VERSION;
-    cache->id                 = *id;
-    cache->catalog_bytes      = catalog_bytes;
-    cache->catalog_crc32      = crc;
-    cache->saved_bounce_count = bounce_before;
-    pro_dmb_ish();
-
-    uint32_t ok = (cache->mount_bounce_count == bounce_before) ? 1u : 0u;
-    cache->valid = ok;
-    pro_dmb_ish();
-
-    cache->seq += 1u; /* even: stable */
-    pro_dmb_ish();
-    pro_irq_restore(irq);
-    return ok;
+uint32_t pro_lens_wake_cache_commit(ProLensWakeCache *cache, const ProLensIdentity *id,
+                                    const uint8_t *buf, uint32_t bytes, uint32_t level) {
+    if (!cache) return 0u;
+    return lens_commit_generation(cache, id, buf, bytes, level, lens_generation(cache));
 }
 
 static uint32_t pro_lens_record_miss(ProLensWakeCache *cache, ProLensWakeMissReason reason, uint32_t invalidate) {
     if (invalidate != 0u) {
-        cache->valid = 0u;
+        lens_clear(cache);
     }
     cache->miss_count += 1u;
     cache->last_miss_reason = (uint32_t)reason;
@@ -831,10 +827,10 @@ uint32_t pro_lens_wake_cache_try_reuse(
     }
 
     /* Seqlock begin: snapshot seq0, bounce0, valid0 BEFORE reading fields. */
-    uint32_t seq0 = cache->seq;
+    uint32_t seq0 = __atomic_load_n(&cache->seq, __ATOMIC_ACQUIRE);
     pro_dmb_ish();
-    uint32_t bounce0 = cache->mount_bounce_count;
-    uint32_t valid0 = cache->valid;
+    uint32_t bounce0 = lens_generation(cache);
+    uint32_t valid0 = __atomic_load_n(&cache->valid, __ATOMIC_ACQUIRE);
 
     if (cache->magic != PRO_LENS_WAKE_CACHE_MAGIC ||
         cache->version != PRO_LENS_WAKE_CACHE_VERSION ||
@@ -842,7 +838,7 @@ uint32_t pro_lens_wake_cache_try_reuse(
         return pro_lens_record_miss(cache, PRO_LENS_MISS_NOT_VALID, 1u);
     }
     /* Cold boot ALWAYS falls back to full SPI0 catalog download. */
-    if (is_wake_from_sleep == 0u) {
+    if (is_wake_from_sleep != 1u) {
         return pro_lens_record_miss(cache, PRO_LENS_MISS_COLD_BOOT, 1u);
     }
     /* Mount-detect GPIO 0.11 must read LOW (seated). */
@@ -858,10 +854,7 @@ uint32_t pro_lens_wake_cache_try_reuse(
         cache->id.total_blocks != id->total_blocks) {
         return pro_lens_record_miss(cache, PRO_LENS_MISS_GEOMETRY, 1u);
     }
-    if (cache->id.lens_id != id->lens_id ||
-        cache->id.serial_hash != id->serial_hash ||
-        cache->id.fw_bcd_major != id->fw_bcd_major ||
-        cache->id.fw_bcd_minor != id->fw_bcd_minor) {
+    if (!lens_same_id(&cache->id, id)) {
         return pro_lens_record_miss(cache, PRO_LENS_MISS_IDENTITY, 1u);
     }
 
@@ -876,7 +869,8 @@ uint32_t pro_lens_wake_cache_try_reuse(
     /* Seqlock end: re-verify seq, bounce_count, and valid AFTER CRC so an ISR
      * detach firing mid-CRC can NEVER produce a false cache hit! */
     pro_dmb_ish();
-    if (cache->seq != seq0 || cache->mount_bounce_count != bounce0 || cache->valid == 0u) {
+    if (__atomic_load_n(&cache->seq, __ATOMIC_ACQUIRE) != seq0 ||
+        lens_generation(cache) != bounce0 || !__atomic_load_n(&cache->valid, __ATOMIC_ACQUIRE)) {
         return pro_lens_record_miss(cache, PRO_LENS_MISS_MOUNT_BOUNCED, 1u);
     }
 
@@ -885,79 +879,37 @@ uint32_t pro_lens_wake_cache_try_reuse(
     return 1u;
 }
 
-/* ============================================================================
- * 4. Live ARMv7-A Trampoline for Lens Wake Catalog (0x012247B4)
- *
- * Verified GFX100S 2.13 disassembly:
- *   0x012247B4: e92d4ff0  push {r4-r11, lr}   (36 B, 4 mod 8)
- *   0x012247B8: e28db020  add  r11, sp, #32
- *   Caller 1 @ 0x01225358: r0 = *(u8 *)(r0 + 4) (mode 2..6 or 9), r1 = 1
- *   Caller 2 @ 0x0122554C: r0 = *(u8 *)(r5 + 4) (mode),           r1 = 6
- *   Returns r0 = 0 on success, -255 (mvn r9, #254) on error.
- *
- * Control block @ 0x01C670A0 (+0x14 err, +0x48 u16 total_blocks, +0x4A/+0x4C flags).
- * Identity block @ 0x01879C04 (+0x53 fw_bcd_major, +0x54 fw_bcd_minor via 0x0122D058).
- *
- * REAL-SILICON SAFETY CONTRACT (strictly fail-closed!):
- *   - 0x012247B4 does NOT pass (dst_buf, wake_flag) in (r0, r1); r0 is a mode
- *     byte and r1 is a phase kind (1 or 6). NEVER dereference r0!
- *   - GPIO 0.11 mount-detect MMIO address, lens_id/serial_hash offsets inside
- *     0x01879C04, and resident SDRAM catalog buffer base are not yet verified
- *     in this module. Until those 3 bindings are confirmed on real silicon, the
- *     live trampoline invokes gfx_pro_lens_wake_tramp_eval() with
- *     catalog_buf = NULL and gpio_0_11_level = 1u (fail-closed) and ALWAYS
- *     replays stock 0x012247B8 verbatim with zero speculative dereferences.
- * ============================================================================ */
-
-#define PRO_MENU_ID_FAST_WAKE_CACHE  51u
-#define PRO_LENS_CTRL_CB_ADDR        0x01C670A0u
-#define PRO_LENS_IDENTITY_ADDR       0x01879C04u
-#define PRO_LENS_WAKE_REPLAY_ADDR    0x012247B8u
-
-uint32_t gfx_pro_lens_wake_tramp_eval(
-    ProLensWakeCache *cache,
-    uint32_t menu_enabled,
-    const ProLensIdentity *id,
-    const uint8_t *catalog_buf,
-    uint32_t catalog_bytes,
-    uint32_t is_wake_from_sleep,
-    uint32_t gpio_0_11_level,
-    uint32_t *out_should_commit
-) {
-    if (out_should_commit != NULL) {
-        *out_should_commit = 0u;
-    }
-    if (cache == NULL || menu_enabled == 0u) {
-        return 0u;
-    }
-    if (id == NULL || catalog_buf == NULL || !pro_lens_validate_geometry(id, catalog_bytes)) {
-        return pro_lens_record_miss(cache, PRO_LENS_MISS_BAD_ARGS, 1u);
-    }
-    if (gpio_0_11_level != 0u) {
-        return pro_lens_record_miss(cache, PRO_LENS_MISS_UNMOUNTED, 1u);
-    }
-    if (pro_lens_wake_cache_try_reuse(
-            cache, id, catalog_buf, catalog_bytes,
-            is_wake_from_sleep, gpio_0_11_level) != 0u) {
-        return 1u;
-    }
-    if (out_should_commit != NULL) {
-        *out_should_commit = 1u;
-    }
-    return 0u;
+/* Only an independently verified, retained catalog can be reused. The
+ * callback runs the complete stock reload on a miss. Snapshot the detach
+ * generation before starting I/O, not merely before computing the CRC. */
+int32_t pro_lens_wake_load(ProLensWakeCache *cache, const ProLensIdentity *id,
+                           const uint8_t *catalog, uint32_t bytes,
+                           uint32_t wake, uint32_t seated_low,
+                           int32_t (*reload)(void *), void *context) {
+    if (!reload) return -1;
+    if (!cache) return reload(context);
+    uint32_t before = lens_generation(cache);
+    if (pro_lens_wake_cache_try_reuse(cache, id, catalog, bytes, wake, seated_low))
+        return 0;
+    if (!id || !catalog || seated_low || !pro_lens_validate_geometry(id, bytes))
+        return reload(context);
+    ProLensIdentity original = *id;
+    int32_t result = reload(context);
+    if (result == 0 && lens_same_id(id, &original))
+        lens_commit_generation(cache, &original, catalog, bytes, seated_low, before);
+    else
+        lens_clear(cache);
+    return result;
 }
 
+/* The 2.13 routine at 0x012247B4 runs a command (0x01224804), waits for
+ * completion (0x01224814), copies individual 2048-byte blocks into scratch
+ * (0x01224A24..30), then dispatches mode-specific processing. Its arguments
+ * are mode and phase, not a catalog pointer and wake flag. No complete
+ * retained catalog, unique lens identity, or detach event is bound here.
+ * Keep the legacy dispatch symbol but never skip these side effects. */
 #if defined(__arm__) && !defined(PRO_LENS_WAKE_HOST_TEST)
-/* Slot-local .bss: 0-byte .pro_shared_state shift! */
-static ProLensWakeCache g_pro_lens_wake_cache;
-
-/* Weak default keeps standalone object clean; strong pro_native_menus.c overrides. */
-__attribute__((weak)) uint32_t gfx_pro_native_menus_get_val(uint32_t menu_id) {
-    (void)menu_id;
-    return 0u;
-}
-
-__attribute__((naked)) static int32_t stock_lens_wake_catalog_replay(
+__attribute__((naked, used)) int32_t gfx_pro_tramp_lens_wake_catalog(
     uint32_t mode_byte __attribute__((unused)),
     uint32_t phase_kind __attribute__((unused))
 ) {
@@ -966,36 +918,5 @@ __attribute__((naked)) static int32_t stock_lens_wake_catalog_replay(
         "ldr  pc, [pc, #-4]\n\t"
         ".word 0x012247B8\n\t"
     );
-}
-
-/* Hook @ 0x012247B4 (exp_orig = 0xE92D4FF0) */
-__attribute__((used)) int32_t gfx_pro_tramp_lens_wake_catalog(
-    uint32_t mode_byte,
-    uint32_t phase_kind
-) {
-    if (gfx_pro_native_menus_get_val(PRO_MENU_ID_FAST_WAKE_CACHE) == 0u) {
-        return stock_lens_wake_catalog_replay(mode_byte, phase_kind);
-    }
-    ProLensIdentity id;
-    id.lens_id      = 0u;
-    id.serial_hash  = 0u;
-    id.fw_bcd_major = *(volatile const uint8_t *)(PRO_LENS_IDENTITY_ADDR + 0x53u);
-    id.fw_bcd_minor = *(volatile const uint8_t *)(PRO_LENS_IDENTITY_ADDR + 0x54u);
-    id.total_blocks = *(volatile const uint16_t *)(PRO_LENS_CTRL_CB_ADDR + 0x48u);
-
-    uint32_t should_commit = 0u;
-    /* Fail-closed until SDRAM catalog base, GPIO 0.11 MMIO/IRQ edge, and
-     * lens_id/serial_hash offsets inside 0x01879C04 are verified on silicon. */
-    (void)gfx_pro_lens_wake_tramp_eval(
-        &g_pro_lens_wake_cache,
-        1u,
-        &id,
-        (const uint8_t *)0,
-        (uint32_t)id.total_blocks * PRO_LENS_CATALOG_BLOCK_BYTES,
-        0u,
-        1u,
-        &should_commit
-    );
-    return stock_lens_wake_catalog_replay(mode_byte, phase_kind);
 }
 #endif

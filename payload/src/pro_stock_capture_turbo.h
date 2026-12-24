@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef GFX100S_PRO_STOCK_CAPTURE_TURBO_H
 #define GFX100S_PRO_STOCK_CAPTURE_TURBO_H
 

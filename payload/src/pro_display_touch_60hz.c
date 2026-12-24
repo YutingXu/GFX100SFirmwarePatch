@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S Firmware 2.13 — Standalone Rear LCD 60Hz, LCDC1 Hardware Color
  * Profiles (+0x418..+0x4d4), and Native Touch-in-Menus Engine
@@ -24,74 +25,13 @@
  * Internal Freestanding Helpers (Zero libc)
  * ========================================================================== */
 
-static void pro_memcpy_u8(uint8_t *dst, const uint8_t *src, uint32_t n) {
-    for (uint32_t i = 0u; i < n; i++) {
-        dst[i] = src[i];
-    }
-}
-
-static uint32_t pro_memeq_u8(const uint8_t *a, const uint8_t *b, uint32_t n) {
-    for (uint32_t i = 0u; i < n; i++) {
-        if (a[i] != b[i]) {
-            return 0u;
-        }
-    }
-    return 1u;
-}
-
-static uint32_t pro_read_be32(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) |
-           ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8)  |
-           ((uint32_t)p[3]);
-}
-
-static uint16_t pro_read_be16(const uint8_t *p) {
-    return (uint16_t)(((uint32_t)p[0] << 8) | (uint32_t)p[1]);
-}
-
 static int32_t pro_iabs32(int32_t v) {
     return (v < 0) ? -v : v;
 }
 
 /* ============================================================================
- * 1. Rear LCD 60.00 Hz / 59.94 Hz RAM-Mirror Controller
+ * 1. Rear LCD 60.00 Hz / 59.94 Hz
  * ========================================================================== */
-
-void pro_lcd60_init(ProLcd60HzState *st) {
-    if (!st) return;
-    uint8_t *raw = (uint8_t *)st;
-    for (uint32_t i = 0u; i < (uint32_t)sizeof(*st); i++) {
-        raw[i] = 0u;
-    }
-}
-
-uint32_t pro_lcd60_validate_mirror(const uint8_t *eeprom_mirror, uint32_t mirror_size) {
-    if (!eeprom_mirror) return 0u;
-    if (mirror_size < (PRO_LCD_PER4_50HZ_OFF + PRO_LCD_PERIOD_SIZE)) return 0u;
-
-    /*
-     * Verify untouched stock Rear LCD template slots 1 (60.00 Hz) & 3 (59.94 Hz):
-     *   - Slot 1 @ 0x4f0: Htotal = 1125 (0x0465), Vtotal = 800 (0x0320), period = 900,000 (0x000DBBA0)
-     *   - Slot 3 @ 0x524: Htotal = 1155 (0x0483), Vtotal = 780 (0x030C), period = 900,900 (0x000DBF24)
-     * Note: bytes [1..2] hold BE16 Htotal, bytes [12..13] hold BE16 Vtotal.
-     */
-    uint16_t s1_htot = pro_read_be16(eeprom_mirror + PRO_LCD_SLOT1_60HZ_OFF + 1u);
-    uint16_t s1_vtot = pro_read_be16(eeprom_mirror + PRO_LCD_SLOT1_60HZ_OFF + 12u);
-    uint32_t p1_val  = pro_read_be32(eeprom_mirror + PRO_LCD_PER1_60HZ_OFF);
-
-    uint16_t s3_htot = pro_read_be16(eeprom_mirror + PRO_LCD_SLOT3_5994HZ_OFF + 1u);
-    uint16_t s3_vtot = pro_read_be16(eeprom_mirror + PRO_LCD_SLOT3_5994HZ_OFF + 12u);
-    uint32_t p3_val  = pro_read_be32(eeprom_mirror + PRO_LCD_PER3_5994HZ_OFF);
-
-    if (s1_htot != 1125u || s1_vtot != 800u || p1_val != PRO_LCD_PERIOD_60HZ_VAL) {
-        return 0u;
-    }
-    if (s3_htot != 1155u || s3_vtot != 780u || p3_val != PRO_LCD_PERIOD_5994HZ_VAL) {
-        return 0u;
-    }
-    return 1u;
-}
 
 static inline void pro_disp_dmb_sy(void) {
 #if defined(__arm__)
@@ -99,165 +39,19 @@ static inline void pro_disp_dmb_sy(void) {
 #endif
 }
 
-static void pro_disp_clean_dcache(const void *ptr, uint32_t len) {
-#if defined(__arm__)
-    if (!ptr || len == 0u) return;
-    uintptr_t cur = ((uintptr_t)ptr) & ~(uintptr_t)31u;
-    uintptr_t end = ((uintptr_t)ptr) + (uintptr_t)len;
-    __asm__ volatile("dmb sy" ::: "memory");
-    while (cur < end) {
-        __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" :: "r"(cur) : "memory");
-        cur += 32u;
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-#else
-    (void)ptr;
-    (void)len;
-#endif
-}
-
-static uint32_t pro_lcd60_slots_are_stock_50hz(const uint8_t *eeprom_mirror) {
-    static const uint32_t k_slot_offs[3] = {
-        PRO_LCD_SLOT0_50HZ_OFF, PRO_LCD_SLOT2_50HZ_OFF, PRO_LCD_SLOT4_50HZ_OFF
-    };
-    static const uint32_t k_per_offs[3] = {
-        PRO_LCD_PER0_50HZ_OFF, PRO_LCD_PER2_50HZ_OFF, PRO_LCD_PER4_50HZ_OFF
-    };
-    for (uint32_t i = 0u; i < 3u; i++) {
-        uint16_t htot = pro_read_be16(eeprom_mirror + k_slot_offs[i] + 1u);
-        uint16_t vtot = pro_read_be16(eeprom_mirror + k_slot_offs[i] + 12u);
-        uint32_t per  = pro_read_be32(eeprom_mirror + k_per_offs[i]);
-        if (htot != 1200u || vtot != 900u || per != PRO_LCD_PERIOD_50HZ_VAL) {
-            return 0u;
-        }
-    }
-    return 1u;
-}
-
-static uint32_t pro_lcd60_write_slots(
-    uint8_t *eeprom_mirror,
-    const uint8_t *slot0_src,
-    const uint8_t *slot2_src,
-    const uint8_t *slot4_src,
-    const uint8_t *per0_src,
-    const uint8_t *per2_src,
-    const uint8_t *per4_src
-) {
-    static const uint16_t k_dst_offs[6] = {
-        PRO_LCD_SLOT0_50HZ_OFF, PRO_LCD_SLOT2_50HZ_OFF, PRO_LCD_SLOT4_50HZ_OFF,
-        PRO_LCD_PER0_50HZ_OFF,  PRO_LCD_PER2_50HZ_OFF,  PRO_LCD_PER4_50HZ_OFF
-    };
-    const uint8_t *const srcs[6] = {
-        slot0_src, slot2_src, slot4_src,
-        per0_src,  per2_src,  per4_src
-    };
-    uint32_t changed = 0u;
-    pro_disp_dmb_sy();
-
-    for (uint32_t i = 0u; i < 6u; i++) {
-        uint32_t sz = (i < 3u) ? PRO_LCD_SLOT_SIZE : PRO_LCD_PERIOD_SIZE;
-        uint8_t *dst = eeprom_mirror + k_dst_offs[i];
-        if (!pro_memeq_u8(dst, srcs[i], sz)) {
-            pro_memcpy_u8(dst, srcs[i], sz);
-            changed = 1u;
-        }
-    }
-
-    if (changed) {
-        pro_disp_clean_dcache(
-            eeprom_mirror + PRO_LCD_SLOT0_50HZ_OFF,
-            (PRO_LCD_PER4_50HZ_OFF + PRO_LCD_PERIOD_SIZE) - PRO_LCD_SLOT0_50HZ_OFF
-        );
-    }
-    return changed;
-}
-
-uint32_t pro_lcd60_apply(
-    ProLcd60HzState *st,
-    uint8_t *eeprom_mirror,
-    uint32_t mirror_size,
-    uint32_t mode,
-    uint32_t pal_25p_50p_active,
-    ProLcdReloadFn reload_cb
-) {
-    if (!st || mode > (uint32_t)PRO_LCD_HZ_59_94) return 0u;
-    if (!pro_lcd60_validate_mirror(eeprom_mirror, mirror_size)) return 0u;
-
-    /* Snapshot exact original 3x26 B + 3x4 B once before any mutation.
-     * Refuse to snapshot if slots 0/2/4 are NOT stock 50.00 Hz (prevents warm-boot
-     * snapshotting an already-patched 60 Hz mirror as stock!). */
-    if (!st->saved_valid) {
-        if (!pro_lcd60_slots_are_stock_50hz(eeprom_mirror)) {
-            return 0u;
-        }
-        pro_memcpy_u8(st->orig_slot0, eeprom_mirror + PRO_LCD_SLOT0_50HZ_OFF, PRO_LCD_SLOT_SIZE);
-        pro_memcpy_u8(st->orig_slot2, eeprom_mirror + PRO_LCD_SLOT2_50HZ_OFF, PRO_LCD_SLOT_SIZE);
-        pro_memcpy_u8(st->orig_slot4, eeprom_mirror + PRO_LCD_SLOT4_50HZ_OFF, PRO_LCD_SLOT_SIZE);
-        pro_memcpy_u8(st->orig_per0,  eeprom_mirror + PRO_LCD_PER0_50HZ_OFF,  PRO_LCD_PERIOD_SIZE);
-        pro_memcpy_u8(st->orig_per2,  eeprom_mirror + PRO_LCD_PER2_50HZ_OFF,  PRO_LCD_PERIOD_SIZE);
-        pro_memcpy_u8(st->orig_per4,  eeprom_mirror + PRO_LCD_PER4_50HZ_OFF,  PRO_LCD_PERIOD_SIZE);
-        st->saved_valid = 1u;
-        st->applied_mode = (uint8_t)PRO_LCD_HZ_STOCK;
-    }
-
-    st->requested_mode = (uint8_t)mode;
-    st->pal_bypass_active = (pal_25p_50p_active != 0u) ? 1u : 0u;
-
-    /* PAL 25p/50p auto-bypass: keep stock 50.00 Hz cleanly while recording PAL */
-    uint32_t eff_mode = (pal_25p_50p_active != 0u) ? (uint32_t)PRO_LCD_HZ_STOCK : mode;
-
-    uint32_t changed = 0u;
-    if (eff_mode == (uint32_t)PRO_LCD_HZ_STOCK) {
-        changed = pro_lcd60_write_slots(
-            eeprom_mirror,
-            st->orig_slot0, st->orig_slot2, st->orig_slot4,
-            st->orig_per0,  st->orig_per2,  st->orig_per4
-        );
-        if (changed) st->restore_count++;
-    } else {
-        uint32_t slot_off = (eff_mode == (uint32_t)PRO_LCD_HZ_60_00) ? PRO_LCD_SLOT1_60HZ_OFF : PRO_LCD_SLOT3_5994HZ_OFF;
-        uint32_t per_off  = (eff_mode == (uint32_t)PRO_LCD_HZ_60_00) ? PRO_LCD_PER1_60HZ_OFF  : PRO_LCD_PER3_5994HZ_OFF;
-        const uint8_t *tpl_slot = eeprom_mirror + slot_off;
-        const uint8_t *tpl_per  = eeprom_mirror + per_off;
-        changed = pro_lcd60_write_slots(
-            eeprom_mirror,
-            tpl_slot, tpl_slot, tpl_slot,
-            tpl_per,  tpl_per,  tpl_per
-        );
-        if (changed) st->patch_count++;
-    }
-
-    st->applied_mode = (uint8_t)eff_mode;
-    if (changed && reload_cb != (ProLcdReloadFn)0) {
-        reload_cb();
-    }
-    return 1u;
-}
-
-uint32_t pro_lcd60_restore(
-    ProLcd60HzState *st,
-    uint8_t *eeprom_mirror,
-    uint32_t mirror_size,
-    ProLcdReloadFn reload_cb
-) {
-    if (!st || !st->saved_valid) return 0u;
-    if (!pro_lcd60_validate_mirror(eeprom_mirror, mirror_size)) return 0u;
-
-    uint32_t changed = pro_lcd60_write_slots(
-        eeprom_mirror,
-        st->orig_slot0, st->orig_slot2, st->orig_slot4,
-        st->orig_per0,  st->orig_per2,  st->orig_per4
-    );
-    st->requested_mode = (uint8_t)PRO_LCD_HZ_STOCK;
-    st->applied_mode = (uint8_t)PRO_LCD_HZ_STOCK;
-    st->pal_bypass_active = 0u;
-    if (changed) {
-        st->restore_count++;
-        if (reload_cb != (ProLcdReloadFn)0) {
-            reload_cb();
-        }
-    }
-    return 1u;
+/* Stock keeps the panel's refresh rate as one index in its display state, and picks
+ * it by the screen it is about to open: 2 (50 Hz) for Live View in the stills
+ * position, 3 or 4 for movie, and the running one for anything else, switch-off
+ * included. Playback opens by itself, always with index 1 (59.94 Hz). Index 11 is
+ * 60.00 Hz. Returns our index for Live View in the stills position, or stock's. */
+uint32_t pro_lcd_rate_index(uint32_t mode, uint32_t screen, uint32_t index, const uint8_t *rows) {
+    if (mode != PRO_LCD_HZ_60_00 && mode != PRO_LCD_HZ_59_94) return index;
+    if (screen != 0x84u && screen != 0x9Cu && screen != 0xAAu) return index;
+    if (index != 1u && index != 2u && index != 11u) return index;
+    const uint32_t ours = mode == PRO_LCD_HZ_60_00 ? 11u : 1u;
+    const uint8_t *row = rows + 4u*ours;        /* index, rate, clock row, spare */
+    if (rows[8] != 2u || rows[9] != 2u || row[0] != ours) return index;
+    return row[1] == (mode == PRO_LCD_HZ_60_00 ? 10u : 1u) ? ours : index;
 }
 
 /* ============================================================================
@@ -321,30 +115,14 @@ static const int16_t k_profile_row_sums[PRO_COLOR_PROF_COUNT][3] = {
 };
 
 /*
- * Verified GFX100S 2.13 LCDC1 1D LUT segment spacing headers:
- *   Bank 0 (+0x448/+0x44c): 07 07 06 06 05 05 04 04 04 04 -> 0x44556677, 0x00000044
- *   Bank 1 (+0x490/+0x494): 05 05 05 05 06 06 06 06 06 06 -> 0x66665555, 0x00000066
- * Baseline 32 monotonic 10-bit knots (0..1023) matching EEPROM 0x0e96 (Bank 0)
- * and 0x0f54 (Bank 1).
+ * The two tone tables of the display controller, 32 rising 10-bit points each. The
+ * camera's own points are read from its driver, never stored here. These are only the
+ * segment widths that stock 2.13 uses. The offsets below were made for them.
  */
 #define PRO_LUT0_HDR0  0x44556677u
 #define PRO_LUT0_HDR1  0x00000044u
 #define PRO_LUT1_HDR0  0x66665555u
 #define PRO_LUT1_HDR1  0x00000066u
-
-static const uint16_t k_lut0_base_knots[PRO_LCDC1_LUT_KNOT_COUNT] = {
-       0u,   84u,  170u,  255u,  340u,  426u,  511u,  554u,
-     596u,  639u,  682u,  724u,  767u,  788u,  810u,  831u,
-     852u,  874u,  895u,  906u,  916u,  927u,  938u,  948u,
-     959u,  970u,  980u,  991u, 1002u, 1012u, 1023u, 1023u
-};
-
-static const uint16_t k_lut1_base_knots[PRO_LCDC1_LUT_KNOT_COUNT] = {
-       0u,   29u,   48u,   70u,   91u,  112u,  133u,  154u,
-     174u,  196u,  216u,  236u,  257u,  277u,  318u,  358u,
-     400u,  441u,  481u,  523u,  564u,  605u,  647u,  688u,
-     729u,  772u,  814u,  855u,  897u,  939u,  980u, 1023u
-};
 
 /* Signed 10-bit tone deltas per profile across the 32 knots (range -18..+28, monotonicity enforced!) */
 static const int8_t k_lut_delta[PRO_COLOR_PROF_COUNT][PRO_LCDC1_LUT_KNOT_COUNT] = {
@@ -495,103 +273,34 @@ void pro_ccm_compose_normalized(
     }
 }
 
+/* The camera's own table with a profile's offsets. A table that we don't know stays as it is. */
 void pro_color_build_lut_bank(
+    const uint32_t stock[PRO_LCDC1_LUT_BANK_WORDS],
     uint32_t profile_id,
     uint32_t bank_idx,
     uint32_t out_words[PRO_LCDC1_LUT_BANK_WORDS]
 ) {
-    if (!out_words) return;
-    if (profile_id >= (uint32_t)PRO_COLOR_PROF_COUNT) {
-        profile_id = (uint32_t)PRO_COLOR_PROF_STOCK_FUJI;
+    if (!stock || !out_words) return;
+    uint32_t known = profile_id < (uint32_t)PRO_COLOR_PROF_COUNT &&
+                     stock[0] == (bank_idx == 0u ? PRO_LUT0_HDR0 : PRO_LUT1_HDR0) &&
+                     stock[1] == (bank_idx == 0u ? PRO_LUT0_HDR1 : PRO_LUT1_HDR1);
+    for (uint32_t w = 0u, prev = 0u; w < PRO_LCDC1_LUT_BANK_WORDS; w++) {
+        out_words[w] = stock[w];
+        if (w < 2u) continue;
+        uint32_t k0 = stock[w] & 0xFFFFu, k1 = stock[w] >> 16;
+        if (k0 > 1023u || k1 > 1023u || k0 < prev || k1 < k0) known = 0u;
+        prev = k1;
     }
+    if (!known) return;
 
-    const uint16_t *base_knots = (bank_idx == 0u) ? k_lut0_base_knots : k_lut1_base_knots;
-    out_words[0] = (bank_idx == 0u) ? PRO_LUT0_HDR0 : PRO_LUT1_HDR0;
-    out_words[1] = (bank_idx == 0u) ? PRO_LUT0_HDR1 : PRO_LUT1_HDR1;
-
-    uint16_t prev = 0u;
-    for (uint32_t w = 0u; w < 16u; w++) {
-        uint32_t i0 = w * 2u;
-        uint32_t i1 = i0 + 1u;
-
-        int32_t v0 = (int32_t)base_knots[i0] + (int32_t)k_lut_delta[profile_id][i0];
-        if (v0 < 0) v0 = 0;
-        if (v0 > 1023) v0 = 1023;
-        if ((uint16_t)v0 < prev) v0 = (int32_t)prev;
-        prev = (uint16_t)v0;
-
-        int32_t v1 = (int32_t)base_knots[i1] + (int32_t)k_lut_delta[profile_id][i1];
-        if (v1 < 0) v1 = 0;
-        if (v1 > 1023) v1 = 1023;
-        if ((uint16_t)v1 < prev) v1 = (int32_t)prev;
-        prev = (uint16_t)v1;
-
-        out_words[2u + w] = ((uint32_t)v0 & 0x03FFu) | (((uint32_t)v1 & 0x03FFu) << 16);
-    }
-}
-
-void pro_color_notify_panel_switch(ProDisplayColorState *st) {
-    if (!st) return;
-    /* Rear LCD <-> EVF panel switch loads a different factory CCM+LUT into LCDC1:
-     * invalidate snapshot so next apply/restore never clobbers EVF with LCD calibration! */
-    st->saved_valid = 0u;
-}
-
-static void pro_color_build_lut_from_saved(
-    const uint32_t *saved_bank_opt,
-    uint32_t profile_id,
-    uint32_t bank_idx,
-    uint32_t out_words[PRO_LCDC1_LUT_BANK_WORDS]
-) {
-    uint32_t exp_hdr0 = (bank_idx == 0u) ? PRO_LUT0_HDR0 : PRO_LUT1_HDR0;
-    uint32_t exp_hdr1 = (bank_idx == 0u) ? PRO_LUT0_HDR1 : PRO_LUT1_HDR1;
-    uint32_t use_saved = 0u;
-
-    if (saved_bank_opt && saved_bank_opt[0] == exp_hdr0 && saved_bank_opt[1] == exp_hdr1) {
-        /* Validate saved per-unit knots are monotonic 10-bit before building relative to them */
-        use_saved = 1u;
-        uint32_t prev_k = 0u;
-        for (uint32_t w = 0u; w < 16u; w++) {
-            uint32_t k0 = saved_bank_opt[2u + w] & 0xFFFFu;
-            uint32_t k1 = (saved_bank_opt[2u + w] >> 16) & 0xFFFFu;
-            if (k0 > 1023u || k1 > 1023u || k0 < prev_k || k1 < k0) {
-                use_saved = 0u;
-                break;
-            }
-            prev_k = k1;
-        }
-    }
-
-    if (!use_saved) {
-        pro_color_build_lut_bank(profile_id, bank_idx, out_words);
-        return;
-    }
-
-    if (profile_id >= (uint32_t)PRO_COLOR_PROF_COUNT) {
-        profile_id = (uint32_t)PRO_COLOR_PROF_STOCK_FUJI;
-    }
-    out_words[0] = exp_hdr0;
-    out_words[1] = exp_hdr1;
-    uint16_t prev = 0u;
-    for (uint32_t w = 0u; w < 16u; w++) {
-        uint32_t i0 = w * 2u;
-        uint32_t i1 = i0 + 1u;
-        int32_t b0 = (int32_t)(saved_bank_opt[2u + w] & 0x03FFu);
-        int32_t b1 = (int32_t)((saved_bank_opt[2u + w] >> 16) & 0x03FFu);
-
-        int32_t v0 = b0 + (int32_t)k_lut_delta[profile_id][i0];
-        if (v0 < 0) v0 = 0;
-        if (v0 > 1023) v0 = 1023;
-        if ((uint16_t)v0 < prev) v0 = (int32_t)prev;
-        prev = (uint16_t)v0;
-
-        int32_t v1 = b1 + (int32_t)k_lut_delta[profile_id][i1];
-        if (v1 < 0) v1 = 0;
-        if (v1 > 1023) v1 = 1023;
-        if ((uint16_t)v1 < prev) v1 = (int32_t)prev;
-        prev = (uint16_t)v1;
-
-        out_words[2u + w] = ((uint32_t)v0 & 0x03FFu) | (((uint32_t)v1 & 0x03FFu) << 16);
+    int32_t prev = 0;
+    for (uint32_t i = 0u; i < PRO_LCDC1_LUT_KNOT_COUNT; i++) {
+        const uint32_t shift = (i & 1u) * 16u, w = 2u + i / 2u;
+        int32_t v = (int32_t)((stock[w] >> shift) & 0x3FFu) + k_lut_delta[profile_id][i];
+        if (v > 1023) v = 1023;
+        if (v < prev) v = prev;
+        prev = v;
+        out_words[w] = (out_words[w] & ~(0xFFFFu << shift)) | ((uint32_t)v << shift);
     }
 }
 
@@ -639,79 +348,103 @@ static void pro_color_write_lut_bank(
     pro_disp_dmb_sy();
 }
 
-uint32_t pro_color_apply_profile(
-    ProDisplayColorState *st,
-    volatile uint32_t *lcdc1_mmio,
-    uint8_t *lcdc1_ctx_opt,
-    uint32_t profile_id
-) {
-    if (!st || !lcdc1_mmio || profile_id >= (uint32_t)PRO_COLOR_PROF_COUNT) {
-        return 0u;
+/* The three parts, handled one by one: matrix, table 0, table 1. */
+static const struct { uint16_t reg, ctx; uint8_t words, saved; } k_part[3] = {
+    { PRO_LCDC1_CCM_REG_OFF,  PRO_LCDC1_CTX_CCM_OFF,  PRO_LCDC1_CCM_REG_COUNT,  0u },
+    { PRO_LCDC1_LUT0_REG_OFF, PRO_LCDC1_CTX_LUT0_OFF, PRO_LCDC1_LUT_BANK_WORDS, 0u },
+    { PRO_LCDC1_LUT1_REG_OFF, PRO_LCDC1_CTX_LUT1_OFF, PRO_LCDC1_LUT_BANK_WORDS, PRO_LCDC1_LUT_BANK_WORDS }
+};
+
+static uint32_t *pro_color_saved(ProDisplayColorState *st, uint32_t part) {
+    return part == 0u ? st->saved_ccm_regs : st->saved_lut_regs + k_part[part].saved;
+}
+
+/* What we write for a profile, from the saved originals. Profile 0: the originals. */
+static void pro_color_part(ProDisplayColorState *st, uint32_t part, uint32_t profile,
+                           uint32_t out[PRO_LCDC1_LUT_BANK_WORDS]) {
+    const uint32_t *saved = pro_color_saved(st, part);
+    if (profile == (uint32_t)PRO_COLOR_PROF_STOCK_FUJI) {
+        for (uint32_t i = 0u; i < k_part[part].words; i++) out[i] = saved[i];
+    } else if (part == 0u) {
+        ProCcm3x3 composed;
+        pro_ccm_compose_normalized(&st->stock_ccm, &k_profile_ccm[profile],
+                                   k_profile_row_sums[profile], &composed);
+        pro_ccm_pack_regs(&composed, saved, out);
+    } else {
+        pro_color_build_lut_bank(saved, profile, part - 1u, out);
     }
+}
 
-    /* Save stock LCDC1 CCM & LUT registers once before any modification */
-    if (!st->saved_valid) {
-        uint32_t ccm_word_base = PRO_LCDC1_CCM_REG_OFF >> 2;
-        for (uint32_t i = 0u; i < PRO_LCDC1_CCM_REG_COUNT; i++) {
-            st->saved_ccm_regs[i] = lcdc1_mmio[ccm_word_base + i];
-        }
-        uint32_t lut_word_base = PRO_LCDC1_LUT0_REG_OFF >> 2;
-        for (uint32_t i = 0u; i < PRO_LCDC1_LUT_TOTAL_WORDS; i++) {
-            st->saved_lut_regs[i] = lcdc1_mmio[lut_word_base + i];
-        }
-        pro_ccm_unpack_regs(st->saved_ccm_regs, &st->stock_ccm);
-
-        /* If MMIO CCM was all-zero (uninitialized test buffer), default base to Identity */
-        int32_t diag_sum = (int32_t)st->stock_ccm.m[0]
-                         + (int32_t)st->stock_ccm.m[4]
-                         + (int32_t)st->stock_ccm.m[8];
-        if (diag_sum == 0) {
-            st->stock_ccm = k_profile_ccm[PRO_COLOR_PROF_STOCK_FUJI];
-        }
-        st->saved_valid = 1u;
-    }
-
-    if (profile_id == (uint32_t)PRO_COLOR_PROF_STOCK_FUJI) {
-        return pro_color_restore_stock(st, lcdc1_mmio, lcdc1_ctx_opt);
-    }
-
-    ProCcm3x3 composed;
-    pro_ccm_compose_normalized(
-        &st->stock_ccm,
-        &k_profile_ccm[profile_id],
-        k_profile_row_sums[profile_id],
-        &composed
-    );
-
-    uint32_t ccm_regs[PRO_LCDC1_CCM_REG_COUNT];
-    pro_ccm_pack_regs(&composed, st->saved_ccm_regs, ccm_regs);
-    pro_color_write_ccm(lcdc1_mmio, lcdc1_ctx_opt, ccm_regs);
-
-    uint32_t lut_bank[PRO_LCDC1_LUT_BANK_WORDS];
-    for (uint32_t b = 0u; b < 2u; b++) {
-        pro_color_build_lut_from_saved(
-            st->saved_lut_regs + b * PRO_LCDC1_LUT_BANK_WORDS,
-            profile_id, b, lut_bank
-        );
-        pro_color_write_lut_bank(lcdc1_mmio, lcdc1_ctx_opt, b, lut_bank);
-    }
-
-    st->active_profile = (uint8_t)profile_id;
+static uint32_t pro_color_same(const volatile uint32_t *at, const uint32_t *want, uint32_t n) {
+    for (uint32_t i = 0u; i < n; i++) if (at[i] != want[i]) return 0u;
     return 1u;
 }
 
-uint32_t pro_color_restore_stock(
+static void pro_color_save(ProDisplayColorState *st, uint32_t part, const volatile uint32_t *from) {
+    uint32_t *saved = pro_color_saved(st, part);
+    for (uint32_t i = 0u; i < k_part[part].words; i++) saved[i] = from[i];
+    if (part != 0u) return;
+    pro_ccm_unpack_regs(st->saved_ccm_regs, &st->stock_ccm);
+    /* An all-zero matrix (test buffer): start from identity. */
+    if ((int32_t)st->stock_ccm.m[0] + st->stock_ccm.m[4] + st->stock_ccm.m[8] == 0) {
+        st->stock_ccm = k_profile_ccm[PRO_COLOR_PROF_STOCK_FUJI];
+    }
+}
+
+/* A slot with older code left a profile on and didn't pass on the originals.
+ * Remember its values as foreign, so that they are never taken for stock's. */
+void pro_color_adopt_foreign(ProDisplayColorState *st, const uint8_t *lcdc1_ctx) {
+    for (uint32_t p = 0u; p < 3u; p++) {
+        pro_color_save(st, p, (const volatile uint32_t *)(const void *)(lcdc1_ctx + k_part[p].ctx));
+    }
+    st->active_profile = (uint8_t)PRO_COLOR_PROF_STOCK_FUJI;
+    st->reserved[1] = 7u;
+    st->saved_valid = 1u;
+}
+
+/* Stock keeps its own copy of these registers in the driver context and loads
+ * the display from it. We write ours to both. So a part of that copy that is
+ * still ours means the saved originals stand, on whichever panel. Anything else
+ * was written by stock and is the new original. Stock fills all of its copy before
+ * it loads the first register (0125B7EC), so the copy is never half done here. */
+uint32_t pro_color_apply_profile(
     ProDisplayColorState *st,
     volatile uint32_t *lcdc1_mmio,
-    uint8_t *lcdc1_ctx_opt
+    uint8_t *lcdc1_ctx,
+    uint32_t profile_id
 ) {
-    if (!st || !st->saved_valid || !lcdc1_mmio) return 0u;
-    pro_color_write_ccm(lcdc1_mmio, lcdc1_ctx_opt, st->saved_ccm_regs);
-    pro_color_write_lut_bank(lcdc1_mmio, lcdc1_ctx_opt, 0u, st->saved_lut_regs);
-    pro_color_write_lut_bank(
-        lcdc1_mmio, lcdc1_ctx_opt, 1u, st->saved_lut_regs + PRO_LCDC1_LUT_BANK_WORDS
-    );
-    st->active_profile = (uint8_t)PRO_COLOR_PROF_STOCK_FUJI;
+    if (!st || !lcdc1_mmio || !lcdc1_ctx || (((uintptr_t)lcdc1_ctx) & 3u) != 0u ||
+        profile_id >= (uint32_t)PRO_COLOR_PROF_COUNT) {
+        return 0u;
+    }
+    uint32_t words[PRO_LCDC1_LUT_BANK_WORDS];
+    uint32_t fresh = 0u;
+    for (uint32_t p = 0u; p < 3u; p++) {
+        const volatile uint32_t *reg = lcdc1_mmio + (k_part[p].reg >> 2);
+        const volatile uint32_t *ctx = (const volatile uint32_t *)(void *)(lcdc1_ctx + k_part[p].ctx);
+        const uint8_t foreign = (uint8_t)(st->reserved[1] & (1u << p));
+        if (st->saved_valid != 0u) {
+            pro_color_part(st, p, st->active_profile, words);
+            if (pro_color_same(ctx, words, k_part[p].words)) continue;
+            /* Stock has new values, but the display block still shows ours. */
+            if ((st->active_profile != 0u || foreign) &&
+                pro_color_same(reg, words, k_part[p].words)) return 0u;
+        }
+        pro_color_save(st, p, ctx);
+        st->reserved[1] = (uint8_t)(st->reserved[1] & ~(1u << p));
+        fresh |= 1u << p;
+    }
+    st->saved_valid = 1u;
+    if (st->reserved[1] != 0u) return 0u;       /* originals not known yet */
+    if (fresh == 0u && st->active_profile == (uint8_t)profile_id) return 1u;
+
+    for (uint32_t p = 0u; p < 3u; p++) {
+        if (profile_id == (uint32_t)PRO_COLOR_PROF_STOCK_FUJI && (fresh & (1u << p))) continue;
+        pro_color_part(st, p, profile_id, words);
+        if (p == 0u) pro_color_write_ccm(lcdc1_mmio, lcdc1_ctx, words);
+        else pro_color_write_lut_bank(lcdc1_mmio, lcdc1_ctx, p - 1u, words);
+    }
+    st->active_profile = (uint8_t)profile_id;
     return 1u;
 }
 
@@ -1230,8 +963,13 @@ uint32_t pro_touch_menu_process(
 }
 
 /* ============================================================================
- * 5. Live GFX100S 2.13 TSK_UI Touch-in-Menus Hook (0x020ACA9C -> 0x021F856C)
- *    100% integer-only / VFPv4-D16 safe (ZERO NEON, ZERO D16..D31, ZERO flash writes)
+ * 5. Touch in the menus (0x020ACA9C -> 0x021F856C, and 0x0124DFD8 in TSK_TOUCHPANEL)
+ *
+ * Stock numbers every finger that goes down (0x018A4068) and puts the number in word 0 of each touch event.
+ * The touch task notes the open list for that number, so a gesture belongs to one screen from the first contact to
+ * the last event. What stock sends: TAP or DOUBLETAP about 0.3 s after the lift, PRESS then UNTOUCH for a finger that
+ * stays longer, FLICK alone, or DRAG ... then UNTOUCH or LONGFLICK. DRAG and the flicks carry the point of
+ * the event before, which for the first of them is where the finger went down.
  * ============================================================================ */
 
 #if defined(__arm__)
@@ -1239,52 +977,350 @@ PRO_SHARED_STATE static ProTouchUiLiveState g_pro_touch_ui_live;
 PRO_SHARED_STATE static uint8_t g_pro_tp_gate_forced;
 #endif
 
-static void pro_touch_ui_reset_drag(ProTouchUiLiveState *st) {
-    st->drag_active   = 0u;
-    st->drag_emitted  = 0u;
-    st->swipe_emitted = 0u;
-    st->start_drag_x  = 0;
-    st->start_drag_y  = 0;
-    st->drag_accum_y  = 0;
+/* Drawn at 1024 x 768. A row or tab edge has 4 px on each side that belong to neither. */
+#define UI_TAB_X1    122
+#define UI_ROW_X0    144
+#define UI_FULL_X0   84      /* a page of SET UP slides over the tabs */
+#define UI_ROW_Y0    96
+#define UI_ROW_H10   766
+#define UI_TAB_H10   865
+#define UI_FOOT_Y0   712
+#define UI_BACK_X0   726
+#define UI_BACK_X1   942
+#define UI_POP_X0    400
+#define UI_POP_Y0    43
+#define UI_POP_Y1    683
+#define UI_POP_ROW_X 432
+#define UI_POP_ROW_Y 56
+#define UI_WHEEL_Y   384     /* a wheel of pictures: the value in use stays here, the others above and below it */
+#define UI_WHEEL_H10 800
+#define UI_WHEEL_X   736     /* the column of pictures */
+#define UI_CARD_X0   288     /* the name of the value in use */
+#define UI_CARD_BACK 140     /* the arrow at the left */
+#define UI_EDGE      4
+#define UI_SWIPE     96
+#define UI_FLICK     110
+#define UI_QUIET     30u     /* 0.3 s in 10 ms ticks, when Live View comes back */
+#define UI_QUIET_IN  25u     /* 0.25 s when a menu stays: the second half of a double tap is not for the list that just opened */
+#define UI_SLIP      38      /* half a row: a finger that slid less has tapped, where it went down */
+#define UI_HOLD10    120     /* 12 px more than half a row before a drag moves on or back: a trembling finger does not flicker */
+#define UI_PALM      10      /* a touch that begins this close to the edge of the screen is the hand that holds the camera */
+
+void pro_touch_ui_live_init(ProTouchUiLiveState *st) {
+    if (st) *st = (ProTouchUiLiveState){0};
 }
 
-static uint32_t pro_touch_clamp_coord(uint32_t v, uint32_t max_v) {
-    return (v <= max_v) ? v : max_v;
+static uint32_t pro_touch_find(const ProTouchUiLiveState *st, uint32_t id) {
+    for (uint32_t i = 0u; i < 2u; ++i)
+        if (__atomic_load_n(&st->id[i], __ATOMIC_ACQUIRE) == (uint16_t)id) return i;
+    return 2u;
+}
+
+/* The touch task calls this once for each finger that goes down. owner: 0 stock's, 1 nobody's, else the open list.
+ * held: the number of a finger that is still down, whose entry must stay, or 0. */
+void pro_touch_ui_contact(ProTouchUiLiveState *st, uint32_t id, uint32_t held, uint32_t owner) {
+    uint32_t i = pro_touch_find(st, id);
+    if (i > 1u) i = held && st->id[id & 1u] == (uint16_t)held ? ~id & 1u : id & 1u;
+    __atomic_store_n(&st->owner[i], PRO_TOUCH_NOBODY, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->id[i], (uint16_t)id, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->owner[i], owner, __ATOMIC_RELEASE);
+}
+
+uint32_t pro_touch_ui_owner(const ProTouchUiLiveState *st, uint32_t id) {
+    const uint32_t i = pro_touch_find(st, id);
+    return i > 1u ? PRO_TOUCH_NOBODY : __atomic_load_n(&st->owner[i], __ATOMIC_ACQUIRE);
+}
+
+static void pro_touch_finish(ProTouchUiLiveState *st, uint32_t id) {
+    const uint32_t i = pro_touch_find(st, id);
+    if (i < 2u)
+        __atomic_store_n(&st->owner[i], PRO_TOUCH_NOBODY, __ATOMIC_RELEASE);
+}
+
+/* Which of n equal targets, or -1 on an edge or outside. size10 is in tenths of a pixel. */
+static int32_t pro_touch_slot(int32_t v, int32_t size10, int32_t n) {
+    if (v < 0) return -1;
+    const int32_t k = v * 10 / size10, in = v - k * size10 / 10;
+    return k < n && in >= UI_EDGE && in < size10 / 10 - UI_EDGE ? k : -1;
+}
+
+/* The entry at visible position pos, counting greyed rows and not hidden ones. -1: none. */
+static int32_t pro_touch_entry(const ProTouchLiveMenuCtx *c, uint32_t pos) {
+    for (uint32_t i = 0u; i < c->entries; ++i)
+        if (c->state[i] != 3u && pos-- == 0u) return (int32_t)i;
+    return -1;
+}
+
+/* Rows the cursor can stop on between here and entry to. The sign is the direction. */
+static int32_t pro_touch_steps(const ProTouchLiveMenuCtx *c, uint32_t to) {
+    int32_t n = 0;
+    for (uint32_t i = c->row; i < to; ) n += c->state[++i] <= 1u;
+    for (uint32_t i = c->row; i > to; ) n -= c->state[--i] <= 1u;
+    return n;
+}
+
+#if defined(__arm__)
+static uint32_t pro_touch_live_ui_menu_cmd_sink(uint32_t cmd_id, uint32_t a1, uint32_t a2, uint32_t a3, void *user);
+#endif
+
+__attribute__((noinline)) static uint32_t pro_touch_send(ProTouchUiLiveState *st, const ProTouchLiveMenuCtx *c, uint32_t cmd, uint32_t n, ProMenuCmdSink sink, void *user) {
+    if (!n || !sink) return 0u;
+    st->cmds_dispatched++;
+#if defined(__arm__)
+    (void)user;                                      /* by its name, so that the check of all calls can read it */
+    return pro_touch_live_ui_menu_cmd_sink(cmd, c->menu_handle, n, 0u, (void *)0);
+#else
+    return sink(cmd, c->menu_handle, n, 0u, user);
+#endif
+}
+
+/* n rows. The command moves the cursor and no more. Stock stores and uses the value under it only when it handles a
+ * key, so in a list of values the last row is a real DOWN or UP, which is returned. */
+static uint32_t pro_touch_step(ProTouchUiLiveState *st, const ProTouchLiveMenuCtx *c, int32_t n, ProMenuCmdSink sink, void *user) {
+    const uint32_t rows = (uint32_t)pro_iabs32(n), key = rows && c->kind >= PRO_TOUCH_POPUP, cmd = n > 0 ? PRO_MCMD_DOWN : PRO_MCMD_UP;
+    uint32_t at = c->row;                            /* where the command must end. state is stock's own, so before it */
+    for (uint32_t left = rows - key; left; left -= c->state[at] <= 1u)
+        if ((at += n > 0 ? 1u : ~0u) >= c->entries) return 0u;
+    (void)pro_touch_send(st, c, cmd, rows - key, sink, user);
+    if (!key || (rows > 1u && (!c->row_now || c->row_now(user) != at))) return 0u;   /* no key from anywhere else */
+    return n > 0 ? PRO_EV_KEY_8DIR_D : PRO_EV_KEY_8DIR_U;
+}
+
+/* Moves the cursor n rows and never past an end, where stock would wrap or stop halfway. */
+static uint32_t pro_touch_scroll(ProTouchUiLiveState *st, const ProTouchLiveMenuCtx *c, int32_t n, ProMenuCmdSink sink, void *user) {
+    const int32_t room = pro_touch_steps(c, n > 0 ? c->entries - 1u : 0u);
+    if (n > 0 ? n > room : n < room) n = room;
+    return pro_touch_step(st, c, n, sink, user);
+}
+
+/* Tab k. Stock keeps SET UP in a group of its own, which only its own UP and DOWN keys enter and leave. So the way out of
+ * it goes to the tab next to it first, and the rest follows with the next event (PRO_TOUCH_TAB). */
+static uint32_t pro_touch_tab(ProTouchUiLiveState *st, const ProTouchLiveMenuCtx *c, int32_t k, ProMenuCmdSink sink, void *user) {
+    const int32_t at = (int32_t)c->tab, setup = (int32_t)c->setup_tab;
+    if (k < 0 || k == at || (c->greyed_tabs >> k & 1u)) return 0u;
+    if (c->picker) {                                 /* its tabs are a list of its own: the last step is stock's key, which draws the page */
+        const int32_t n = pro_iabs32(k - at) - 1;
+        if (c->level == 1u && !pro_touch_send(st, c, PRO_MCMD_BACK, PRO_TOUCH_KEEP, sink, user)) return 0u;
+        (void)pro_touch_send(st, c, k > at ? PRO_MCMD_DOWN : PRO_MCMD_UP, (uint32_t)n, sink, user);
+        return k > at ? PRO_EV_KEY_8DIR_D : PRO_EV_KEY_8DIR_U;
+    }
+    /* Out of the page first. From the column of tabs, UP and DOWN go exactly as far as they are told. */
+    if (c->level == 1u && !pro_touch_send(st, c, PRO_MCMD_BACK, PRO_TOUCH_KEEP, sink, user)) return 0u;
+    if (at == setup) return (k < at ? PRO_EV_KEY_8DIR_U : PRO_EV_KEY_8DIR_D) | (pro_iabs32(k - at) == 1 ? 0u : PRO_TOUCH_TAB(k));
+    if (at < setup ? k >= setup : k <= setup) {      /* to SET UP or past it */
+        const int32_t n = at < setup ? setup - 1 - at : at - setup - 1;
+        (void)pro_touch_send(st, c, at < setup ? PRO_MCMD_DOWN : PRO_MCMD_UP, (uint32_t)n, sink, user);
+        return (at < setup ? PRO_EV_KEY_8DIR_D : PRO_EV_KEY_8DIR_U) | (k == setup ? 0u : PRO_TOUCH_TAB(k));
+    }
+    (void)pro_touch_send(st, c, k > at ? PRO_MCMD_DOWN : PRO_MCMD_UP, (uint32_t)pro_iabs32(k - at), sink, user);
+    return 0u;
+}
+
+/* Columns that turn, and sliders. Only stock's own keys act here: a value above or below the marked one is that many
+ * keys away, another column too. OK and BACK are the words in the last line of the screen. */
+static uint32_t pro_touch_tap_keys(const ProTouchLiveMenuCtx *c, int32_t x, int32_t y) {
+    const int32_t dx = c->kind == PRO_TOUCH_SLIDER ? 198 : 0;           /* there the line stands further left */
+    if (y >= UI_FOOT_Y0)
+        return x >= 430 - dx && x < 650 - dx ? PRO_EV_KEY_EXE_OK : x >= 720 - dx && x < 980 - dx ? PRO_EV_KEY_DISP_BACK : 0u;
+    if (x < UI_FULL_X0 - 14) return PRO_EV_KEY_DISP_BACK;
+    if (!c->mid) return 0u;
+    if (c->kind == PRO_TOUCH_SLIDER)                                    /* + and the arrow above the number, - and the one below */
+        return x >= 330 || pro_iabs32(y - (int32_t)c->mid) < 30 ? 0u : y < (int32_t)c->mid ? PRO_EV_KEY_8DIR_U : PRO_EV_KEY_8DIR_D;
+    int32_t col = x >= (int32_t)c->split[0];
+    if (c->split[1] && x >= (int32_t)c->split[1]) col = 2;
+    int32_t n = col - (int32_t)c->tab;
+    if (n) return (n > 0 ? PRO_EV_KEY_8DIR_R : PRO_EV_KEY_8DIR_L) | PRO_TOUCH_MORE(pro_iabs32(n) - 1);
+    n = pro_touch_slot(y - (int32_t)c->mid + 38 + 2 * 77, UI_ROW_H10 + 1, 5) - 2;
+    if (n < -2 || !n || pro_iabs32(n) >= (int32_t)c->visible) return 0u;
+    if (c->ends && (uint32_t)((int32_t)c->row + n) >= c->entries) return 0u;
+    return (n > 0 ? PRO_EV_KEY_8DIR_D : PRO_EV_KEY_8DIR_U) | PRO_TOUCH_MORE(pro_iabs32(n) - 1);
+}
+
+/* EDIT QUICK MENU with 16, 12, 8 or 4 places. Only stock's arrow keys: its commands for right and left change to another
+ * list here. The first place is greyed, so the way into the top line goes along the line first. */
+static uint32_t pro_touch_tap_grid(const ProTouchLiveMenuCtx *c, int32_t x, int32_t y) {
+    if (y >= UI_FOOT_Y0) return x >= 220 && x < 440 ? PRO_EV_KEY_EXE_OK : x >= 510 && x < 730 ? PRO_EV_KEY_DISP_BACK : 0u;
+    const uint32_t few = c->entries == 4u, w = few ? 2u : 4u;
+    const int32_t col = pro_touch_slot(few ? x - 97 : x, few ? 4150 : 2560, (int32_t)w);
+    const int32_t row = few ? pro_touch_slot(y - 131, 2540, 2) : c->entries == 8u ? pro_touch_slot(y - 159, 2240, 2) :
+                        c->entries == 12u ? pro_touch_slot(y - 94, 1925, 3) : pro_touch_slot(y - 78, 1533, 4);
+    if (col < 0 || row < 0 || c->state[w * (uint32_t)row + (uint32_t)col]) return 0u;
+    const int32_t dx = col - (int32_t)(c->row % w), dy = row - (int32_t)(c->row / w);
+    const uint32_t kx = dx > 0 ? PRO_EV_KEY_8DIR_R : PRO_EV_KEY_8DIR_L, ky = dy > 0 ? PRO_EV_KEY_8DIR_D : PRO_EV_KEY_8DIR_U;
+    const uint32_t nx = (uint32_t)pro_iabs32(dx), ny = (uint32_t)pro_iabs32(dy);
+    if (!nx && !ny) return PRO_EV_KEY_EXE_OK;
+    if (!nx || !ny) return nx ? kx | PRO_TOUCH_MORE(nx - 1u) : ky | PRO_TOUCH_MORE(ny - 1u);
+    return row ? ky | PRO_TOUCH_MORE(ny - 1u) | PRO_TOUCH_THEN(kx, nx) : kx | PRO_TOUCH_MORE(nx - 1u) | PRO_TOUCH_THEN(ky, ny);
+}
+
+static uint32_t pro_touch_tap(ProTouchUiLiveState *st, const ProTouchLiveMenuCtx *c, int32_t x, int32_t y, uint32_t twice,
+                              ProMenuCmdSink sink, void *user) {
+    int32_t slot;
+    uint32_t top = c->top;
+    if (c->kind == PRO_TOUCH_COLUMN || c->kind == PRO_TOUCH_SLIDER) return pro_touch_tap_keys(c, x, y);
+    if (c->kind == PRO_TOUCH_GRID) return pro_touch_tap_grid(c, x, y);
+    if (c->kind == PRO_TOUCH_LIST) {                 /* rows as on a page. What stands beside or under them does nothing */
+        if (x < UI_FULL_X0) return PRO_EV_KEY_DISP_BACK;
+        if (y >= UI_FOOT_Y0) return c->ends && x >= UI_BACK_X0 && x < UI_BACK_X1 ? PRO_EV_KEY_EXE_OK : 0u;
+        if (x < (int32_t)c->split[0]) return 0u;
+        slot = pro_touch_slot(y - UI_ROW_Y0, UI_ROW_H10, 8);
+        if (c->ends && c->visible < 8u) slot -= (int32_t)(8u - c->visible) / 2;
+        if (slot >= (int32_t)c->rows) return 0u;
+    } else if (c->kind == PRO_TOUCH_WHEEL) {
+        if (c->left_sets && y >= UI_FOOT_Y0 && x < 660)
+            return x >= 130 && x < 360 ? PRO_EV_KEY_8DIR_L : x >= 420 && x < 660 ? PRO_EV_KEY_EXE_OK : 0u;
+        if (x < UI_CARD_BACK) return PRO_EV_KEY_DISP_BACK;
+        if (c->beside) return 0u;
+        slot = pro_touch_slot(y - (UI_WHEEL_Y - 40 - 8 * 80), UI_WHEEL_H10, 16) - 8;
+        if (x < UI_CARD_X0 || slot < -8 || (x < UI_WHEEL_X && slot)) return 0u;
+        for (uint32_t i = 0u; i < c->row; ++i) slot += c->state[i] != 3u;
+        top = 0u;
+    } else if (c->kind == PRO_TOUCH_POPUP) {
+        if (x < UI_POP_X0 || y < UI_POP_Y0 || y >= UI_POP_Y1) return PRO_EV_KEY_DISP_BACK;
+        if (c->beside || x < UI_POP_ROW_X) return 0u;
+        slot = pro_touch_slot(y - UI_POP_ROW_Y, UI_ROW_H10 + 1, 8);
+        if (slot < 0) return 0u;
+    } else {
+        if (y >= UI_FOOT_Y0) {
+            if (c->picker == 1u && x >= 440 && x < 680) return PRO_EV_KEY_EXE_OK;
+            return x < UI_BACK_X0 || x >= UI_BACK_X1 ? 0u : c->picker > 1u ? PRO_EV_KEY_EXE_OK : PRO_EV_KEY_DISP_BACK;
+        }
+        if (c->kind == PRO_TOUCH_FULL || c->kind == PRO_TOUCH_PLACE) {
+            if (x < UI_FULL_X0) return PRO_EV_KEY_DISP_BACK;
+            if (x < (int32_t)c->split[0]) return 0u;                    /* the picture of the camera beside the rows */
+        } else if (x < UI_TAB_X1) {
+            return pro_touch_tab(st, c, pro_touch_slot(y - UI_ROW_Y0, UI_TAB_H10, (int32_t)c->tabs), sink, user);
+        } else if (x < UI_ROW_X0) {
+            return 0u;
+        } else if (c->level == 0u) {                 /* the cursor is in the tab column: enter the page */
+            return y >= UI_ROW_Y0 && pro_touch_send(st, c, PRO_MCMD_OK, PRO_TOUCH_KEEP, sink, user) ? PRO_TOUCH_AGAIN : 0u;
+        }
+        slot = pro_touch_slot(y - UI_ROW_Y0, UI_ROW_H10, 8);
+    }
+    if (slot < 0) return 0u;
+    if ((c->kind == PRO_TOUCH_FULL || c->kind == PRO_TOUCH_POPUP) && !c->picker && c->visible < 8u) {     /* a short list stands in the middle */
+        slot -= (int32_t)(8u - c->visible) / 2;
+        if (slot < 0) return 0u;
+    }
+    const int32_t to = pro_touch_entry(c, top + (uint32_t)slot);
+    if (to < 0 || c->state[to]) return 0u;           /* 1 is greyed as well, only the cursor may stand on it */
+    if (c->kind == PRO_TOUCH_PLACE && (uint32_t)to != c->row) {      /* every key carries the line one place further */
+        const int32_t n = pro_touch_steps(c, (uint32_t)to);
+        return (n > 0 ? PRO_EV_KEY_8DIR_D : PRO_EV_KEY_8DIR_U) | PRO_TOUCH_MORE(pro_iabs32(n) - 1);
+    }
+    if ((uint32_t)to == c->row) return c->entered ? 0u : c->left_sets ? PRO_EV_KEY_8DIR_L : PRO_EV_KEY_EXE_OK;
+    const uint32_t key = pro_touch_step(st, c, pro_touch_steps(c, (uint32_t)to), sink, user);
+    if (key) return key | PRO_TOUCH_THEN_OK | (uint32_t)to << 16;    /* a value: stock's own key marks it, its own OK sets it */
+    return (twice || c->boxes) && c->row_now && c->row_now(user) == (uint32_t)to ? PRO_EV_KEY_EXE_OK : 0u;
+}
+
+/* One touch event of a gesture that began on the list in c. Returns the key it stands for: 1 OK, 9 BACK,
+ * 58 UP, 62 DOWN, 0 none. */
+uint32_t gfx_pro_touch_ui_dispatch_event(
+    ProTouchUiLiveState *st,
+    uint32_t ev,
+    const uint32_t *p,
+    const ProTouchLiveMenuCtx *c,
+    ProMenuCmdSink sink,
+    void *user
+) {
+    const uint32_t id = p[0];
+    if (c->kind == PRO_TOUCH_KEYS_ONLY || !c->entries || c->row >= c->entries ||
+        p[1] >= PRO_TOUCH_LCD_W || p[2] >= PRO_TOUCH_LCD_H) return 0u;
+    const int32_t x = (int32_t)p[1], y = (int32_t)p[2];
+    const uint32_t moved = st->moved_id == (uint16_t)id ? st->moved : 0u;
+    uint32_t key = 0u;
+
+    switch (ev) {
+    case PRO_EV_TP_GESTURE_PRESS:
+        return 0u;
+    case PRO_EV_TP_GESTURE_UNTOUCH:                 /* a slow tap */
+        if (moved == 2u && c->lifted) { key = pro_touch_tap(st, c, st->from_x, st->from_y, 0u, sink, user); break; }
+        if (moved || !c->lifted) { pro_touch_finish(st, id); return 0u; }
+        /* fall through */
+    case PRO_EV_TP_GESTURE_TAP:
+    case PRO_EV_TP_GESTURE_DOUBLETAP:
+        st->from_x = (uint16_t)x; st->from_y = (uint16_t)y;
+        key = pro_touch_tap(st, c, x, y, ev == PRO_EV_TP_GESTURE_DOUBLETAP, sink, user);
+        break;
+    case PRO_EV_TP_GESTURE_DRAG:
+    case PRO_EV_TP_GESTURE_FLICK:
+    case PRO_EV_TP_GESTURE_LONGFLICK: {
+        if (moved < 2u) {
+            st->from_x = (uint16_t)p[3]; st->from_y = (uint16_t)p[4];
+            st->moved = moved ? 3u : 2u; st->moved_id = (uint16_t)id; st->rows = 0;
+        }
+        if (st->from_x >= PRO_TOUCH_LCD_W || st->from_y >= PRO_TOUCH_LCD_H) { st->moved = 3u; return 0u; }
+        const int32_t dx = x - (int32_t)st->from_x, dy = y - (int32_t)st->from_y, ax = pro_iabs32(dx), ay = pro_iabs32(dy);
+        if (ax >= UI_SLIP || ay >= UI_SLIP) st->moved = 3u;
+        if (st->moved == 2u) {                       /* stock calls 20 pixels a drag, a finger needs more */
+            if (ev == PRO_EV_TP_GESTURE_DRAG) return 0u;
+            key = pro_touch_tap(st, c, st->from_x, st->from_y, 0u, sink, user);
+            break;
+        }
+        if (c->touch_mode != 1u || c->beside) return 0u;
+        if (st->rows == 0 && dx >= UI_SWIPE && ax > 2 * ay) { key = PRO_EV_KEY_DISP_BACK; break; }
+        if (st->rows == 0 && c->kind == PRO_TOUCH_COLUMN && -dx >= UI_SWIPE && ax > 2 * ay) { key = PRO_EV_KEY_8DIR_R; break; }
+        if (ev == PRO_EV_TP_GESTURE_DRAG) {
+            if ((st->rows == 0 && ay <= ax) || c->kind == PRO_TOUCH_GRID) return 0u;
+            const int32_t row10 = c->kind == PRO_TOUCH_WHEEL ? UI_WHEEL_H10 : UI_ROW_H10;
+            const int32_t off = -dy * 10 - st->rows * row10, half = row10 / 2 - UI_HOLD10;     /* from the row it is on */
+            int32_t n = pro_iabs32(off) < row10 / 2 + UI_HOLD10 ? 0 : (off < 0 ? off - half : off + half) / row10;
+            if (!n) return 0u;
+            if (c->kind >= PRO_TOUCH_COLUMN) {       /* one key for an event. The next event brings the rest */
+                n = n > 0 ? 1 : -1;
+                if (c->kind == PRO_TOUCH_PLACE && !pro_touch_steps(c, n > 0 ? 0u : c->entries - 1u)) return 0u;    /* stock would go round */
+                key = (n > 0) == (c->kind == PRO_TOUCH_COLUMN) ? PRO_EV_KEY_8DIR_D : PRO_EV_KEY_8DIR_U;
+            } else {
+                key = pro_touch_scroll(st, c, n, sink, user);
+            }
+            st->rows = (int8_t)(st->rows + n);
+            if (key) st->cmds_dispatched++;
+            return key;                              /* the drag goes on */
+        }
+        /* A quick finger mostly sends a few drags first, and stock then calls it LONGFLICK. It turns the page all the same,
+         * counted from the row where the finger went down. */
+        if (ay >= UI_FLICK && ay > 2 * ax && c->visible > c->rows && c->kind < PRO_TOUCH_COLUMN) {
+            /* The first row of the next or the previous page. A popup slides instead: one row stays in view.
+             * A wheel turns by the four pictures that are in view on one side. */
+            uint32_t pos = 0u;
+            uint32_t was = c->row;
+            for (int32_t k = pro_iabs32(st->rows); k && was != (st->rows > 0 ? 0u : c->entries - 1u); k -= c->state[was] <= 1u) was += st->rows > 0 ? ~0u : 1u;
+            for (uint32_t i = 0u; i < was; ++i) pos += c->state[i] != 3u;
+            const uint32_t n = c->rows, page = c->kind == PRO_TOUCH_POPUP ? n - 1u : c->kind == PRO_TOUCH_WHEEL ? 4u : n;
+            const uint32_t from = c->kind == PRO_TOUCH_POPUP || c->kind == PRO_TOUCH_WHEEL ? pos : pos / n * n;
+            if (dy < 0 ? from + page < c->visible : from > 0u) {
+                int32_t to = pro_touch_entry(c, dy < 0 ? from + page : from > page ? from - page : 0u);
+                while (to >= 0 && (uint32_t)to < c->entries && c->state[to] > 1u) ++to;
+                if (to >= 0 && (uint32_t)to < c->entries && (dy < 0) == ((uint32_t)to > c->row))
+                    key = pro_touch_step(st, c, pro_touch_steps(c, (uint32_t)to), sink, user);
+            }
+        }
+        break;
+    }
+    case PRO_EV_TP_GESTURE_LONGPRESS:               /* no tap any more, but it may still scroll */
+        if (!moved) { st->moved = 1u; st->moved_id = (uint16_t)id; st->rows = 0; }
+        return 0u;
+    default:                                        /* two fingers */
+        break;
+    }
+    pro_touch_finish(st, id);
+    if (key) st->cmds_dispatched++;
+    return key;
 }
 
 #if defined(__arm__)
 static uint32_t pro_touch_valid_tbl_addr(uint32_t tbl_addr);
+
+static uint32_t pro_touch_is_settings_or_menu_scr(uint32_t ui_mode, uint32_t scr) {
+    /* 5 = SETUP/SETTINGS, 6 = the same from playback; 0x0400..0x04FF (except 0x0456 Q-Menu) = menu/setup screens;
+     * 0x0112 = DRIVE menu. Never let Rear LCD taps leak through these to Touch-AF! */
+    if (ui_mode - 5u < 2u) return 1u;
+    if (scr == 0x0112u) return 1u;
+    if (scr >= 0x0400u && scr < 0x0500u && scr != 0x0456u) return 1u;
+    return 0u;
+}
 #endif
-
-static uint32_t pro_touch_tab_from_handle(uint32_t menu_handle, uint32_t fallback_tab, uint32_t is_movie) {
-    /* Verified STILL_ROOT (0x01555040): 93=IQ, 94=AFMF, 95=SHOOT, 96=FLASH, 97(144/145/146/148)=SETUP(4), 98=MYMENU(5), 99=DRIVE(6)
-     * Verified MOVIE_ROOT (0x0151A2B0): 100..104=0..4, 97=SETUP(5), 105=MYMENU(6), 106=DRIVE(7) */
-    if (menu_handle == 97u) {
-        return (is_movie != 0u) ? 5u : 4u;
-    }
-    static const uint8_t k_ids[17]  = {
-        93u, 94u, 95u, 96u, 144u, 145u, 146u, 148u, 98u, 99u,
-        100u, 101u, 102u, 103u, 104u, 105u, 106u
-    };
-    static const uint8_t k_tabs[17] = {
-        0u, 1u, 2u, 3u, 4u, 4u, 4u, 4u, 5u, 6u,
-        0u, 1u, 2u, 3u, 4u, 6u, 7u
-    };
-    for (uint32_t i = 0u; i < 17u; i++) {
-        if (menu_handle == (uint32_t)k_ids[i]) return (uint32_t)k_tabs[i];
-    }
-    return (fallback_tab < MAIN_TAB_COUNT) ? fallback_tab : 0u;
-}
-
-void pro_touch_ui_live_init(ProTouchUiLiveState *st) {
-    if (!st) return;
-    pro_touch_ui_reset_drag(st);
-    st->active_tab       = 0u;
-    st->prev_drag_y      = 0;
-    st->last_menu_handle = 0u;
-    st->touch_hits       = 0u;
-    st->cmds_dispatched  = 0u;
-}
 
 static void pro_touch_swallow_event(
     uint32_t *ev_id_ptr,
@@ -1310,376 +1346,51 @@ static void pro_touch_swallow_event(
 }
 
 #if defined(__arm__)
-static uint32_t pro_touch_is_settings_or_menu_scr(uint32_t ui_mode, uint32_t scr) {
-    /* 5 = SETUP/SETTINGS; 0x0400..0x04FF (except 0x0456 Q-Menu) = menu/setup screens;
-     * 0x0112 = DRIVE menu. Never let Rear LCD taps leak through these to Touch-AF! */
-    if (ui_mode == 5u) return 1u;
-    if (scr == 0x0112u) return 1u;
-    if (scr >= 0x0400u && scr < 0x0500u && scr != 0x0456u) return 1u;
-    return 0u;
-}
-#endif
-
-static void pro_touch_rewrite_key_event(
-    uint32_t *ev_id_ptr,
-    uint32_t *ev_sub_ptr,
-    uint32_t key_ev_id
-) {
-    *ev_id_ptr = key_ev_id;
-    if (ev_sub_ptr) {
-        *ev_sub_ptr = 0u;
-    }
-    /* Stock TSK_UI (0x01F75170) inspects *(uint16_t *)(ev_id_ptr + 2) (offset +8)
-     * when ev_id == 9 (DISP_B). Clear it only when ev_sub_ptr is contiguous at +4. */
-    if (ev_sub_ptr == (ev_id_ptr + 1)) {
-        volatile uint16_t *ev_flag = (volatile uint16_t *)((uint8_t *)ev_id_ptr + 8u);
-        *ev_flag = 0u;
-    }
-}
-
-static uint32_t pro_touch_ui_emit_cmd(
-    ProTouchUiLiveState *st,
-    ProMenuCmdSink cmd_sink,
-    void *sink_user,
-    uint32_t cmd_id,
-    uint32_t menu_handle,
-    uint32_t arg2
-) {
-    if (cmd_sink) {
-        (void)cmd_sink(cmd_id, menu_handle, arg2, 0u, sink_user);
-    }
-    st->cmds_dispatched++;
-    return 1u;
-}
-
-uint32_t gfx_pro_touch_ui_dispatch_event(
-    ProTouchUiLiveState *st,
-    uint32_t *ev_id_ptr,
-    uint32_t *ev_sub_ptr,
-    uint32_t *ev_payload_ptr,
-    const ProTouchLiveMenuCtx *ctx,
-    ProMenuCmdSink cmd_sink,
-    void *sink_user
-) {
-    if (!st || !ev_id_ptr || !ev_payload_ptr || !ctx) return 0u;
-
-    uint32_t ev_id = *ev_id_ptr;
-
-    /* Pass through all non-touch events untouched; clear drag flags on physical nav keys */
-    if (ev_id < PRO_EV_TP_GESTURE_UNTOUCH || ev_id > PRO_EV_TP_GESTURE_PINCH_END) {
-        if (ev_id == PRO_EV_KEY_EXE_OK || ev_id == PRO_EV_KEY_DISP_BACK ||
-            (ev_id >= PRO_EV_KEY_8DIR_U && ev_id <= PRO_EV_KEY_8DIR_PUSH)) {
-            pro_touch_ui_reset_drag(st);
-        }
-        return 0u;
-    }
-
-    /* Feature OFF, menu closed, or horizontal Q-Menu (menu_type=2) -> leave stock touch untouched */
-    if (ctx->touch_mode == 0u || ctx->menu_open == 0u || ctx->menu_type == 2u) {
-        pro_touch_ui_reset_drag(st);
-        return 0u;
-    }
-
-    /* Clear stale gesture state if active menu changed mid-touch (e.g. without UNTOUCH) */
-    if (ctx->menu_handle != st->last_menu_handle) {
-        pro_touch_ui_reset_drag(st);
-        st->last_menu_handle = ctx->menu_handle;
-    }
-
-    st->touch_hits++;
-    const uint32_t allow_drag_flick = (ctx->touch_mode == 1u) ? 1u : 0u; /* 1=TAP+DRAG, 2=TAP ONLY */
-    const uint32_t menu_handle      = ctx->menu_handle;
-    uint32_t actions = 0u;
-
-    /* Compute active menu row geometry upfront so BACK zone never hijacks DRIVE row 9 (LIVE GND) */
-    const uint32_t is_drive = (ctx->menu_type == 13u) ? 1u : 0u;
-    uint32_t vis_rows = ctx->items_per_page;
-    if (is_drive) {
-        if (vis_rows == 0u || vis_rows > DRIVE_ROW_COUNT) vis_rows = DRIVE_ROW_COUNT;
-    } else {
-        if (vis_rows == 0u || vis_rows > 12u) vis_rows = 8u;
-    }
-    const uint32_t row_y0 = is_drive ? DRIVE_TOP_Y : MAIN_LIST_TOP_Y;
-    const uint32_t row_h  = is_drive
-        ? DRIVE_ROW_H
-        : ((vis_rows > 8u) ? ((MAIN_LIST_BOT_Y - MAIN_LIST_TOP_Y) / vis_rows) : MAIN_ROW_H);
-    const uint32_t back_min_y = (is_drive && vis_rows >= DRIVE_ROW_COUNT) ? DRIVE_BOT_Y : MAIN_LIST_BOT_Y;
-
-    if (ev_id == PRO_EV_TP_GESTURE_UNTOUCH) {
-        pro_touch_ui_reset_drag(st);
-        pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
-        return 0u;
-    }
-
-    /* Suppress LONGPRESS / PINCH / 2-finger DRAG (0xB015) / 2-finger END (0xB016) inside menus */
-    if (ev_id == PRO_EV_TP_GESTURE_LONGPRESS ||
-        ev_id == PRO_EV_TP_GESTURE_PINCH ||
-        ev_id == PRO_EV_TP_GESTURE_DRAG_END ||
-        ev_id == PRO_EV_TP_GESTURE_PINCH_END) {
-        pro_touch_ui_reset_drag(st);
-        pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
-        return 0u;
-    }
-
-    if (ev_id == PRO_EV_TP_GESTURE_PRESS) {
-        int32_t x = (int32_t)pro_touch_clamp_coord(ev_payload_ptr[1], PRO_TOUCH_LCD_W - 1u);
-        int32_t y = (int32_t)pro_touch_clamp_coord(ev_payload_ptr[2], PRO_TOUCH_LCD_H - 1u);
-        pro_touch_ui_reset_drag(st);
-        st->drag_active  = 1u;
-        st->start_drag_x = x;
-        st->start_drag_y = y;
-        st->prev_drag_y  = y;
-        pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
-        return 0u;
-    }
-
-    if (ev_id == PRO_EV_TP_GESTURE_TAP || ev_id == PRO_EV_TP_GESTURE_DOUBLETAP) {
-        uint32_t x = pro_touch_clamp_coord(ev_payload_ptr[1], PRO_TOUCH_LCD_W - 1u);
-        uint32_t y = pro_touch_clamp_coord(ev_payload_ptr[2], PRO_TOUCH_LCD_H - 1u);
-        pro_touch_ui_reset_drag(st);
-
-        /* 1. Bottom BACK bar zone (bottom-left Fuji BACK hint or bottom-right corner) -> DISP/BACK (9) */
-        if (y >= back_min_y && (x < MAIN_TAB_MAX_X || x >= 870u)) {
-            pro_touch_rewrite_key_event(ev_id_ptr, ev_sub_ptr, PRO_EV_KEY_DISP_BACK);
-            st->cmds_dispatched++;
-            return 1u;
-        }
-
-        /* 2. Right Scroll Rail (x >= MAIN_SCROLL_MIN_X): Page Up / Page Down (multi-page only) */
-        if (x >= MAIN_SCROLL_MIN_X && y >= MAIN_LIST_TOP_Y && y < MAIN_LIST_BOT_Y) {
-            if (ctx->total_items == 0u || ctx->total_items > vis_rows) {
-                uint32_t cmd = (y < MAIN_SCROLL_MID_Y) ? PRO_MCMD_PAGE_UP : PRO_MCMD_PAGE_DOWN;
-                actions += pro_touch_ui_emit_cmd(st, cmd_sink, sink_user, cmd, menu_handle, 1u);
-            }
-            pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
-            return actions;
-        }
-
-        /* 3. Left Tab Column (x < MAIN_TAB_MAX_X): step out of child submenu (is_child>=2), or switch top-level tab (is_child==0/1) */
-        if (x < MAIN_TAB_MAX_X && !is_drive) {
-            if (ctx->is_child >= 2u) {
-                pro_touch_rewrite_key_event(ev_id_ptr, ev_sub_ptr, PRO_EV_KEY_DISP_BACK);
-                st->cmds_dispatched++;
-                return 1u;
-            }
-            if (y >= MAIN_LIST_TOP_Y && y < MAIN_LIST_BOT_Y) {
-                uint32_t tapped_tab = (y - MAIN_LIST_TOP_Y) / MAIN_TAB_H;
-                if (tapped_tab >= MAIN_TAB_COUNT) tapped_tab = MAIN_TAB_COUNT - 1u;
-                uint32_t is_movie = 0u;
-#if defined(__arm__)
-                if (menu_handle == 97u) {
-                    const uint32_t tbl_addr = *(const volatile uint32_t *)PRO_MENU_CTX_PTR_ADDR;
-                    if (pro_touch_valid_tbl_addr(tbl_addr) &&
-                        *(const volatile uint32_t *)(tbl_addr + 0x10u) == 0x0151A2B0u) {
-                        is_movie = 1u;
-                    }
-                }
-#endif
-                uint32_t cur_tab = pro_touch_tab_from_handle(menu_handle, st->active_tab, is_movie);
-                int32_t diff = (int32_t)tapped_tab - (int32_t)cur_tab;
-                if (diff != 0) {
-                    uint32_t cmd = (diff > 0) ? 6u : 7u; /* Verified 0x01F3C510: 6=NEXT_TAB, 7=PREV_TAB */
-                    int32_t steps = pro_iabs32(diff);
-                    if (steps > 6) steps = 6;
-                    for (int32_t s = 0; s < steps; ++s) {
-                        actions += pro_touch_ui_emit_cmd(st, cmd_sink, sink_user, cmd, menu_handle, 1u);
-                    }
-                    st->active_tab = (uint8_t)tapped_tab;
-                }
-            }
-            pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
-            return actions;
-        }
-
-        /* 4. Main / Submenu / Drive item row hit-test */
-        if (y >= row_y0 && y < row_y0 + vis_rows * row_h) {
-            uint32_t tapped_row = (y - row_y0) / row_h;
-            if (tapped_row >= vis_rows) tapped_row = vis_rows - 1u;
-
-            /* Stock GFX100S 2.13 @ 0x01F3BE04..0x01F3BE1C computes cur_page=(ipp+0x01B07E88)/ipp
-             * and 0x01F3BBB8 paginates in fixed vis_rows blocks (0..7, 8..15, ...). Honor an explicit
-             * ctx->page_top only when distinct from cur_idx and within the active window (so live
-             * 0x01B07E88==cur_idx never breaks 2nd-tap!). */
-            uint32_t page_top = (ctx->cur_idx / vis_rows) * vis_rows;
-            if (ctx->page_top != ctx->cur_idx &&
-                ctx->page_top < ctx->cur_idx &&
-                (ctx->cur_idx - ctx->page_top) < vis_rows) {
-                page_top = ctx->page_top;
-            }
-            if (ctx->total_items > 0u) {
-                if (ctx->total_items <= page_top || tapped_row >= (ctx->total_items - page_top)) {
-                    pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
-                    return 0u;
-                }
-            }
-            uint32_t cur_row = ctx->cur_idx - page_top;
-
-            int32_t delta = (int32_t)tapped_row - (int32_t)cur_row;
-            if (delta != 0) {
-                uint32_t cmd = (delta > 0) ? PRO_MCMD_DOWN : PRO_MCMD_UP;
-                int32_t steps = pro_iabs32(delta);
-                if (steps > (int32_t)vis_rows) steps = (int32_t)vis_rows;
-                for (int32_t s = 0; s < steps; ++s) {
-                    actions += pro_touch_ui_emit_cmd(st, cmd_sink, sink_user, cmd, menu_handle, 1u);
-                }
-                if (ev_id == PRO_EV_TP_GESTURE_DOUBLETAP) {
-                    pro_touch_rewrite_key_event(ev_id_ptr, ev_sub_ptr, PRO_EV_KEY_EXE_OK);
-                    st->cmds_dispatched++;
-                    actions++;
-                } else {
-                    pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
-                }
-                return actions;
-            }
-
-            /* Tapped already-highlighted row -> native MENU/OK (ev_id = 1) */
-            pro_touch_rewrite_key_event(ev_id_ptr, ev_sub_ptr, PRO_EV_KEY_EXE_OK);
-            st->cmds_dispatched++;
-            return 1u;
-        }
-
-        pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
-        return 0u;
-    }
-
-    if (ev_id == PRO_EV_TP_GESTURE_DRAG || ev_id == PRO_EV_TP_GESTURE_FLICK || ev_id == PRO_EV_TP_GESTURE_LONGFLICK) {
-        if (!allow_drag_flick) {
-            if (ev_id != PRO_EV_TP_GESTURE_DRAG) pro_touch_ui_reset_drag(st);
-            pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
-            return 0u;
-        }
-        /* Verified at 0x0124EB38 / 0x0124EAA0 / 0x0124FBF4 AND stock decoder 0x01F3D340..0x01F3D36C:
-         * [1]=cur_x, [2]=cur_y, [3]=prev_x, [4]=prev_y (dx = [1]-[3], dy = [2]-[4]). */
-        int32_t cur_x  = (int32_t)pro_touch_clamp_coord(ev_payload_ptr[1], PRO_TOUCH_LCD_W - 1u);
-        int32_t cur_y  = (int32_t)pro_touch_clamp_coord(ev_payload_ptr[2], PRO_TOUCH_LCD_H - 1u);
-        int32_t prev_x = (int32_t)pro_touch_clamp_coord(ev_payload_ptr[3], PRO_TOUCH_LCD_W - 1u);
-        int32_t prev_y = (int32_t)pro_touch_clamp_coord(ev_payload_ptr[4], PRO_TOUCH_LCD_H - 1u);
-
-        if (ev_id == PRO_EV_TP_GESTURE_DRAG) {
-            if (!st->drag_active) {
-                st->drag_active  = 1u;
-                st->start_drag_x = prev_x;
-                st->start_drag_y = prev_y;
-                st->prev_drag_y  = prev_y;
-                st->drag_accum_y = 0;
-            }
-            int32_t total_dx = cur_x - st->start_drag_x;
-            int32_t total_dy = cur_y - st->start_drag_y;
-            int32_t abs_dx   = pro_iabs32(total_dx);
-            int32_t abs_dy   = pro_iabs32(total_dy);
-            if (!st->swipe_emitted && total_dx >= TOUCH_SWIPE_BACK_PX && total_dx > (2 * abs_dy)) {
-                st->swipe_emitted = 1u;
-                pro_touch_rewrite_key_event(ev_id_ptr, ev_sub_ptr, PRO_EV_KEY_DISP_BACK);
-                st->cmds_dispatched++;
-                return 1u;
-            }
-            if ((ctx->total_items == 0u || ctx->total_items > 1u) &&
-                (st->drag_emitted != 0u || (abs_dy >= TOUCH_DRAG_START_PX && abs_dy > abs_dx))) {
-                if (st->drag_emitted == 0u && st->drag_accum_y == 0) {
-                    st->drag_accum_y = total_dy;
-                } else {
-                    st->drag_accum_y += (cur_y - st->prev_drag_y);
-                }
-                st->prev_drag_y = cur_y;
-                while (st->drag_accum_y <= -TOUCH_DRAG_STEP_PX && actions < 4u) {
-                    st->drag_accum_y += TOUCH_DRAG_STEP_PX;
-                    actions += pro_touch_ui_emit_cmd(st, cmd_sink, sink_user, PRO_MCMD_DOWN, menu_handle, 1u);
-                    st->drag_emitted = 1u;
-                }
-                while (st->drag_accum_y >= TOUCH_DRAG_STEP_PX && actions < 4u) {
-                    st->drag_accum_y -= TOUCH_DRAG_STEP_PX;
-                    actions += pro_touch_ui_emit_cmd(st, cmd_sink, sink_user, PRO_MCMD_UP, menu_handle, 1u);
-                    st->drag_emitted = 1u;
-                }
-            } else {
-                st->prev_drag_y = cur_y;
-            }
-            pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
-            return actions;
-        }
-
-        /* FLICK / LONGFLICK: use cumulative delta from PRESS when active, else stock cur - prev */
-        int32_t total_dx = cur_x - (st->drag_active ? st->start_drag_x : prev_x);
-        int32_t total_dy = cur_y - (st->drag_active ? st->start_drag_y : prev_y);
-        int32_t abs_dx   = pro_iabs32(total_dx);
-        int32_t abs_dy   = pro_iabs32(total_dy);
-        if (!st->swipe_emitted && abs_dx >= TOUCH_SWIPE_BACK_PX && abs_dx > (2 * abs_dy)) {
-            uint32_t key = (total_dx > 0) ? PRO_EV_KEY_DISP_BACK : PRO_EV_KEY_EXE_OK;
-            pro_touch_ui_reset_drag(st);
-            pro_touch_rewrite_key_event(ev_id_ptr, ev_sub_ptr, key);
-            st->cmds_dispatched++;
-            return 1u;
-        }
-        if (st->drag_emitted == 0u &&
-            (ctx->total_items == 0u || ctx->total_items > vis_rows) &&
-            abs_dy >= TOUCH_FLICK_MIN_PX && abs_dy > (2 * abs_dx)) {
-            uint32_t cmd = (total_dy < 0) ? PRO_MCMD_PAGE_DOWN : PRO_MCMD_PAGE_UP;
-            actions += pro_touch_ui_emit_cmd(st, cmd_sink, sink_user, cmd, menu_handle, 1u);
-        }
-        pro_touch_ui_reset_drag(st);
-        pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
-        return actions;
-    }
-
-    pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
-    return 0u;
-}
-
-#if defined(__arm__)
 extern uint32_t gfx_pro_native_menus_get_touch_menu(void) __attribute__((weak));
 extern uint32_t gfx_pro_native_menus_get_display_profile(void) __attribute__((weak));
-extern uint32_t gfx_pro_native_menus_get_lcd_refresh(void) __attribute__((weak));
+extern uint32_t gfx_pro_native_menus_peek_lcd_refresh(void) __attribute__((weak));
 
-static ProDisplayColorState g_pro_color_live;
-static uint32_t g_pro_color_last_src_sz;
-static uint8_t  g_pro_color_lock;
-
-static ProLcd60HzState g_pro_lcd60_live;
-static uint8_t  g_pro_lcd60_lock;
+/* Kept in the shared area (pro_osd_abgr_hook.c), so that the slot we switch to
+ * knows the panel's original values and OFF can restore them. */
+#define PRO_COLOR_SHARED_MARK 0xC5u   /* reserved[0]: these originals were saved by this code */
 #endif
 
 uint32_t pro_color_profile_apply(uint32_t profile_id) {
     if (profile_id >= (uint32_t)PRO_COLOR_PROF_COUNT) return 0u;
 #if defined(__arm__)
     /* Non-blocking SMP trylock so concurrent LCDC1/TSK_UI calls never race */
-    if (__atomic_test_and_set(&g_pro_color_lock, __ATOMIC_ACQUIRE)) {
-        return 0u;
+    uint8_t *const lock = pro_color_shared_lock();
+    ProDisplayColorState *const st = pro_color_shared();
+    if (__atomic_test_and_set(lock, __ATOMIC_ACQUIRE)) {
+        return 0u;   /* the caller tries again on the next frame */
     }
+    const uint32_t known = st->reserved[0] == PRO_COLOR_SHARED_MARK;
+    const uint32_t foreign = !known && pro_color_shared_last() != 0u;
 
-    /* Fast O(1) skip when STOCK is active & nothing was ever modified */
-    if (profile_id == (uint32_t)PRO_COLOR_PROF_STOCK_FUJI && g_pro_color_live.saved_valid == 0u) {
-        __atomic_clear(&g_pro_color_lock, __ATOMIC_RELEASE);
+    /* Fast O(1) skip when STOCK is active & nothing is modified */
+    if (profile_id == (uint32_t)PRO_COLOR_PROF_STOCK_FUJI && !foreign &&
+        (!known || st->saved_valid == 0u ||
+         (st->active_profile == 0u && st->reserved[1] == 0u))) {
+        __atomic_clear(lock, __ATOMIC_RELEASE);
         return 1u;
     }
 
     uint8_t *const lcdc1_ctx = (uint8_t *)PRO_LCDC1_CTX_ADDR;
     /* Verify LCDC1 driver ctx (0x01CB15DC) is initialized and belongs to LCDC1 (id==1), never HDMI LCDC0 */
     if (lcdc1_ctx[0x40u] == 0u || lcdc1_ctx[0x00u] != 1u) {
-        __atomic_clear(&g_pro_color_lock, __ATOMIC_RELEASE);
+        __atomic_clear(lock, __ATOMIC_RELEASE);
         return 0u;
     }
 
     volatile uint32_t *const lcdc1_mmio = (volatile uint32_t *)PRO_LCDC1_MMIO_BASE;
-    const uint32_t cur_src_sz = lcdc1_mmio[PRO_LCDC1_SRC_SIZE_OFF >> 2] & 0x0FFF0FFFu;
-    if (cur_src_sz != 0u) {
-        if (g_pro_color_last_src_sz != 0u && cur_src_sz != g_pro_color_last_src_sz) {
-            /* Rear LCD (1024x768) <-> EVF (1280x960) switch: never clobber new panel's factory LUT/CCM! */
-            pro_color_notify_panel_switch(&g_pro_color_live);
-        }
-        g_pro_color_last_src_sz = cur_src_sz;
+    if (!known) {
+        pro_color_init(st);
+        if (foreign) pro_color_adopt_foreign(st, lcdc1_ctx);
+        st->reserved[0] = PRO_COLOR_SHARED_MARK;
     }
 
-    if (profile_id == (uint32_t)PRO_COLOR_PROF_STOCK_FUJI && g_pro_color_live.saved_valid == 0u) {
-        __atomic_clear(&g_pro_color_lock, __ATOMIC_RELEASE);
-        return 1u;
-    }
-    if (g_pro_color_live.saved_valid != 0u && g_pro_color_live.active_profile == (uint8_t)profile_id) {
-        __atomic_clear(&g_pro_color_lock, __ATOMIC_RELEASE);
-        return 1u;
-    }
-
-    uint32_t ok = pro_color_apply_profile(&g_pro_color_live, lcdc1_mmio, lcdc1_ctx, profile_id);
-    __atomic_clear(&g_pro_color_lock, __ATOMIC_RELEASE);
+    uint32_t ok = pro_color_apply_profile(st, lcdc1_mmio, lcdc1_ctx, profile_id);
+    __atomic_clear(lock, __ATOMIC_RELEASE);
     return ok;
 #else
     return 1u;
@@ -1698,63 +1409,101 @@ void gfx_pro_display_color_sync(void) {
 #endif
 }
 
-uint32_t pro_lcd60_sync_live(uint32_t mode, uint32_t pal_25p_50p_active) {
-    if (mode > (uint32_t)PRO_LCD_HZ_59_94) return 0u;
 #if defined(__arm__)
-    if (__atomic_test_and_set(&g_pro_lcd60_lock, __ATOMIC_ACQUIRE)) {
-        return 0u;
-    }
+/* Times stock picked a rate, and times it got ours. For the replays and for HIL. */
+uint32_t g_pro_lcd_picks[2] __attribute__((used));
 
-    const uint8_t pal = (pal_25p_50p_active != 0u) ? 1u : 0u;
-    if (mode == (uint32_t)PRO_LCD_HZ_STOCK && g_pro_lcd60_live.saved_valid == 0u) {
-        __atomic_clear(&g_pro_lcd60_lock, __ATOMIC_RELEASE);
-        return 1u;
-    }
-    if (g_pro_lcd60_live.saved_valid != 0u &&
-        g_pro_lcd60_live.requested_mode == (uint8_t)mode &&
-        g_pro_lcd60_live.pal_bypass_active == pal) {
-        __atomic_clear(&g_pro_lcd60_lock, __ATOMIC_RELEASE);
-        return 1u;
-    }
+static uint32_t pro_lcd_choice(void) {
+    return gfx_pro_native_menus_peek_lcd_refresh != (uint32_t (*)(void))0 ? gfx_pro_native_menus_peek_lcd_refresh() : 0u;
+}
 
-    uint8_t *const eeprom_mirror = *(uint8_t *const volatile *)PRO_EEPROM_MIRROR_PTR_ADDR;
-    const uintptr_t addr = (uintptr_t)eeprom_mirror;
-    if (addr < 0x00040000u || addr >= 0x40000000u) {
-        __atomic_clear(&g_pro_lcd60_lock, __ATOMIC_RELEASE);
-        return 0u;
-    }
+/* Live View has the display give a pulse at one line of every picture, and seems to
+ * wait for it. 50 Hz has 900 lines, 60.00 Hz 800 and 59.94 Hz 780. Stock picks the
+ * line for 50 Hz, up to 810 and more, and on a shorter picture its driver puts the
+ * last line there. So the line has to be in place before the picture gets shorter,
+ * and has to stay there until it is long again:
+ *   1. With the option on, and from then on until the camera is started again, no
+ *      line above PRO_LCD_LINE_MAX is set.
+ *   2. A shorter picture is only picked once such a line stands in the display.
+ * Both hold in any order of changes and also after a switch to the other slot. */
+#define PRO_LCD_LINE_MAX 704u           /* stock's own line for a slower Live View; 76 below 780 */
 
-    /* Intentionally pass NULL reload_cb: verified 0x012642A4 loads static ROM HDMI table 0x016D4DC8,
-     * NOT the EEPROM mirror (real mirror period reader is 0x01270458/0x012708BC). */
-    uint32_t ok = pro_lcd60_apply(
-        &g_pro_lcd60_live,
-        eeprom_mirror,
-        PRO_EEPROM_MIRROR_SIZE,
-        mode,
-        pal,
-        (ProLcdReloadFn)0
+static uint32_t pro_lcd_line_ready(void) {
+    const volatile uint8_t *const ctx = (const volatile uint8_t *)PRO_LCDC1_CTX_ADDR;
+    if (ctx[0x00u] != 1u || ctx[0x40u] == 0u) return 0u;
+    if ((*(const volatile uint16_t *)(const volatile void *)(ctx + 0x730u) & 0xFFFu) > PRO_LCD_LINE_MAX) return 0u;
+    return (*(const volatile uint32_t *)(PRO_LCDC1_MMIO_BASE + 0x28u) & 0xFFFu) <= PRO_LCD_LINE_MAX;
+}
+
+uint32_t gfx_pro_lcd_line(uint32_t line, uint32_t display) {
+    volatile uint8_t *const armed = pro_lcd_armed_shared();
+    if (*armed == 0u) {
+        if (pro_lcd_choice() == PRO_LCD_HZ_STOCK) return line;
+        *armed = 1u;
+    }
+    const uint32_t ctx = ((uint32_t (*)(uint32_t))0x0124FFC0u)(display);     /* stock's own lookup, reads only */
+    if (ctx != PRO_LCDC1_CTX_ADDR) return line;         /* HDMI */
+    return line > PRO_LCD_LINE_MAX ? PRO_LCD_LINE_MAX : line;
+}
+
+/* 0x0235CAC8 `strh r5, [fp, #-24]`, reached only when stock sets a line (r0 was 1).
+ * Taking the line away again, as at the end of Live View, does not pass here. */
+__attribute__((naked)) void gfx_pro_hook_lcd_line(void) {
+    __asm__ volatile(
+        "push {r0, r1, r2, r3, ip, lr}\n\t"
+        "mov  r1, r0\n\t"
+        "uxth r0, r5\n\t"
+        "bl   gfx_pro_lcd_line\n\t"
+        "strh r0, [fp, #-24]\n\t"
+        "pop  {r0, r1, r2, r3, ip, pc}\n\t"
     );
-    __atomic_clear(&g_pro_lcd60_lock, __ATOMIC_RELEASE);
-    return ok;
-#else
-    (void)pal_25p_50p_active;
-    return 1u;
-#endif
 }
 
-void gfx_pro_lcd60_sync(uint32_t pal_25p_50p_active) {
-#if defined(__arm__)
-    uint32_t mode = 0u;
-    if (gfx_pro_native_menus_get_lcd_refresh != (uint32_t (*)(void))0) {
-        mode = gfx_pro_native_menus_get_lcd_refresh();
+uint32_t gfx_pro_hook_lcd_pick(uint32_t index, uint32_t screen) {
+    const uint32_t mode = pro_lcd_choice();
+    g_pro_lcd_picks[0]++;
+    if (mode == PRO_LCD_HZ_STOCK || *(const volatile uint8_t *)0x01A46189u != 0u) return index;     /* HDMI: stock's */
+    const uint32_t ours = pro_lcd_rate_index(mode, screen, index, (const uint8_t *)0x016D09CCu);
+    if (ours == index) return index;
+    /* Asleep (13) or switching off (14, 15), now or next: never start a change of the
+     * rate. If the panel already runs at ours it stays there, as stock's 50 Hz would. */
+    if (*(const volatile uint8_t *)0x01CBFC98u - 13u <= 2u || *(const volatile uint8_t *)0x01CBFC9Bu - 13u <= 2u) {
+        const uint32_t running = *(const volatile uint8_t *)0x01A4618Du;
+        return running == 11u || running == ours ? running : index;
     }
-    if (mode <= (uint32_t)PRO_LCD_HZ_59_94) {
-        (void)pro_lcd60_sync_live(mode, pal_25p_50p_active);
-    }
-#else
-    (void)pal_25p_50p_active;
-#endif
+    *pro_lcd_armed_shared() = 1u;                       /* first, so that no other line comes in between */
+    pro_disp_dmb_sy();
+    if (!pro_lcd_line_ready()) return index;            /* stock's rate, until Live View opens again */
+    g_pro_lcd_picks[1]++;
+    return ours;
 }
+
+/* 0x0228F8DC, stock's routine that picks the rate for a screen. It runs first, as it
+ * is. From then on the rate is stock's own state: every later request, also at
+ * switch-off, goes by it without any code of ours. */
+__attribute__((naked)) void gfx_pro_tramp_lcd_pick(void) {
+    __asm__ volatile(
+        "push {r0, lr}\n\t"
+        "bl   1f\n\t"
+        "pop  {r1, lr}\n\t"
+        "b    gfx_pro_hook_lcd_pick\n\t"
+        "1:\n\t"
+        ".word 0xe92d4830\n\t"          /* push {r4, r5, fp, lr} @ 0x0228F8DC */
+        "ldr  pc, [pc, #-4]\n\t"
+        ".word 0x0228f8e0\n\t"
+    );
+}
+
+/* Replaces `bl 0x01251370` at 0x02389BE0. Live View reads the running rate back
+ * and sorts it into classes. On this camera it always wants the class of 50 Hz,
+ * which 59.94 Hz falls into as well, but 60.00 Hz has a class of its own. Report
+ * it as 50 Hz while the option is on, or Live View would keep changing it back.
+ * With the option at STOCK, or over HDMI, it sees the truth and changes the rate itself. */
+void gfx_pro_hook_lcd_class(uint8_t *now) {
+    ((void (*)(uint8_t *))0x01251370u)(now);
+    if (now[3] == 0u && now[5] == 11u && pro_lcd_choice() != PRO_LCD_HZ_STOCK) now[5] = 2u;
+}
+#endif
 
 #if defined(__arm__)
 
@@ -1765,6 +1514,111 @@ static uint32_t pro_touch_valid_tbl_addr(uint32_t tbl_addr) {
             (tbl_addr >= 0x01000000u && tbl_addr < 0x04000000u)) ? 1u : 0u;
 }
 
+#define UI32(a) (*(const volatile uint32_t *)(uintptr_t)(a))
+#define UI16(a) (*(const volatile uint16_t *)(uintptr_t)(a))
+#define UI8(a)  (*(const volatile uint8_t *)(uintptr_t)(a))
+#define UI_TICK 0x0005C104u     /* 10 ms */
+#define UI_TP   0x018A4048u     /* TSK_TOUCHPANEL: +0x2C status, +0x32 1 = finger just down, +0x34 its number. +12: second finger */
+#define UI_TP_TWICE 0x018A4120u  /* the wait for a double tap in ms, as this touch uses it. Copied from 0x01813188 at each start */
+
+/* Stock's names for its screens are at 0x010793A4. Only screens named here take touch. Every question, FORMAT_OK and the
+ * RESET ones among them, has a screen of its own that is not here, so there no touch acts.
+ * A list with rows, or columns and sliders with the place of the marked value and of the lines between the columns. */
+#define UI_ROWS PRO_TOUCH_POPUP
+static const struct { uint16_t scr; uint8_t kind; uint8_t split0, split1, mid; } k_touch_screens[] = {     /* places / 4 */
+    { 0x400u, UI_ROWS, 0, 0, 0 }, { 0x407u, UI_ROWS, 0, 0, 0 },             /* MENU_REC, SETUP */
+    { 0x403u, UI_ROWS, 0, 0, 0 },                                           /* the playback menu */
+    { 0x410u, UI_ROWS, 0, 0, 0 }, { 0x411u, UI_ROWS, 0, 0, 0 }, { 0x412u, UI_ROWS, 0, 0, 0 }, { 0x413u, UI_ROWS, 0, 0, 0 },
+    { 0x447u, UI_ROWS, 0, 0, 0 }, { 0x448u, UI_ROWS, 0, 0, 0 },             /* CONNECT_SETTING, BUTTON_SETTING */
+    { 0x146u, PRO_TOUCH_FULL, 0, 0, 0 },                                    /* DISPLAY CUSTOM SETTING: OK ticks a box, and the list stays */
+    { 0x140u, PRO_TOUCH_FULL, 0, 0, 0 }, { 0x13Fu, PRO_TOUCH_FULL, 0, 0, 0 },     /* EDIT/SAVE CUSTOM SETTING: C1 to C6, and what to do with one */
+    { 0x462u, PRO_TOUCH_PLACE, 0, 0, 0 },                                   /* MY MENU SETTING, see pro_touch_my_setting */
+    { 0x45Cu, PRO_TOUCH_GRID, 0, 0, 0 },                                    /* EDIT QUICK MENU */
+    { 0x45Du, PRO_TOUCH_LIST, 21, 0, 0 },                                   /* what stands in one of its places */
+    { 0x443u, UI_ROWS, 185, 0, 0 },                                         /* FN_SET_MENU: the buttons, at the right */
+    { 0x444u, PRO_TOUCH_LIST, 21, 0, 0 },                                   /* what a button does: pages of eight */
+    { 0x45Eu, UI_ROWS, 0, 0, 0 },                                           /* MENU_COVER_2COLUMN */
+    { 0x460u, PRO_TOUCH_LIST, 21, 0, 0 },                                   /* F-LOG/HLG/RAW RECORDING: pages of five */
+    { 0x463u, PRO_TOUCH_LIST, 222, 0, 1 },                                  /* AF-C CUSTOM SETTINGS */
+    { 0x469u, PRO_TOUCH_LIST, 32, 0, 0 },                                   /* SHUTTER TYPE */
+    { 0x46Au, PRO_TOUCH_COLUMN, 158, 0, 80 },                               /* RAW RECORDING */
+    { 0x491u, PRO_TOUCH_COLUMN, 101, 175, 80 },                             /* MOVIE MODE */
+    { 0x497u, PRO_TOUCH_COLUMN, 138, 0, 107 },                              /* GRAIN EFFECT */
+    { 0x496u, PRO_TOUCH_SLIDER, 0, 0, 96 },                                 /* CLARITY */
+};
+
+#define UI_PLAY_ROOT 0x01526010u
+
+static uint32_t pro_touch_in_setup(void) {
+    return UI8(0x01CBFC98u) - 5u < 2u;               /* 5 from photo and movie, 6 from playback */
+}
+
+static uint32_t pro_touch_list_scr(uint32_t scr) {
+    /* SET UP is stock's state machine 72: state 2 its first page, 3 every other plain list. FORMAT_OK is 10, the RESET
+     * questions 61 and up. The state changes with the key, a moment before the screen number. */
+    for (uint32_t i = 0u; i < sizeof k_touch_screens / sizeof k_touch_screens[0]; ++i)
+        if (k_touch_screens[i].scr == scr) {
+            if (scr == 0x0462u && UI16(0x02D6A89Cu) - 4u > 4u) return 0u;
+            if (k_touch_screens[i].kind != UI_ROWS) return i + 1u;
+            return (pro_touch_in_setup() ? UI16(0x02D6A89Cu) == (scr == 0x0407u ? 2u : 3u) : scr == 0x0400u || scr == 0x0403u) ? i + 1u : 0u;
+        }
+    return 0u;
+}
+
+/* Lists whose choices start something. Their rows take a key. A tap beside them closes them, as with every list. */
+static uint32_t pro_touch_starts(uint32_t item) {
+    return item == 0x12Bu || item == 0x15Eu;             /* FORMAT, RESET */
+}
+
+/* FORMAT and RESET, their lists and everything below them. */
+static uint32_t pro_touch_danger(uint32_t tbl) {
+    for (uint32_t i = 0u; i < 6u && tbl; ++i, tbl = UI32(tbl + 0x10u))
+        if (pro_touch_starts(UI16(tbl + 4u))) return 1u;
+    return 0u;
+}
+
+/* The playback menu's lists of values. Every other list there does something to pictures: ERASE, RESIZE, PROTECT, the orders.
+ * SWITCH SLOT, SIMULTANEOUS DELETE, VOICE MEMO SETTING, DISP ASPECT, and ours from 0x700 on. */
+static uint32_t pro_touch_play_value(uint32_t item) {
+    return item == 0x6F8u || item == 0x6EDu || item == 0x6EBu || item == 0x6EFu || item >= 0x700u;
+}
+
+/* The top of the menu that a list hangs in: the photo, the movie, the playback or MY MENU's root. 0: any other. */
+static uint32_t pro_touch_root(uint32_t tbl) {
+    uint32_t top = tbl;
+    for (uint32_t i = 0u; i < 6u && UI32(top + 0x10u); ++i) top = UI32(top + 0x10u);
+    return top == 0x01555040u || top == 0x0151A2B0u || top == 0x0151F210u || top == UI_PLAY_ROOT ? top : 0u;
+}
+
+/* Who owns a touch that begins now: 0 stock (Live View, playback, Q menu), else the open list, else nobody. */
+static uint32_t pro_touch_screen(void) {
+    const uint32_t scr = UI16(0x01CC6424u), tbl = UI32(PRO_MENU_CTX_PTR_ADDR);
+    const uint32_t open = UI8(PRO_MENU_OPEN_BYTE_ADDR) != 0u && pro_touch_valid_tbl_addr(tbl);
+    if (scr == 0x0456u || (open && UI8(tbl + 2u) == 2u && scr != 0x045Cu)) return 0u;
+    if (open) return pro_touch_list_scr(scr) ? tbl : PRO_TOUCH_NOBODY;
+    return pro_touch_is_settings_or_menu_scr(UI8(0x01CBFC98u), scr) ? PRO_TOUCH_NOBODY : 0u;
+}
+
+/* SET UP takes its time to open, 1.5 s from the photo menu and more from playback. Nothing is open meanwhile. */
+static uint32_t pro_touch_opening(void) {
+    const uint32_t scr = UI16(0x01CC6424u);
+    return pro_touch_in_setup() && UI8(PRO_MENU_OPEN_BYTE_ADDR) == 0u && (scr == 0u || scr == 0x0400u || scr == 0x0403u || scr == 0x0407u);
+}
+
+/* The hand that holds the camera: a touch that begins on the very edge of the screen. */
+static uint32_t pro_touch_palm(uint32_t x, uint32_t y) {
+    return x - UI_PALM >= PRO_TOUCH_LCD_W - 2u * UI_PALM || y - UI_PALM >= PRO_TOUCH_LCD_H - 2u * UI_PALM;
+}
+
+static uint32_t pro_touch_evf(void) {
+    const uint32_t src_sz = UI32(PRO_LCDC1_MMIO_BASE + PRO_LCDC1_SRC_SIZE_OFF);
+    return (src_sz & 0xFFFu) == 1280u && ((src_sz >> 16) & 0xFFFu) == 960u;
+}
+
+static uint32_t pro_touch_mode(void) {
+    return gfx_pro_native_menus_get_touch_menu != (uint32_t (*)(void))0 ? gfx_pro_native_menus_get_touch_menu() : 0u;
+}
+
 static uint32_t pro_touch_live_ui_menu_cmd_sink(
     uint32_t cmd_id,
     uint32_t a1,
@@ -1773,13 +1627,336 @@ static uint32_t pro_touch_live_ui_menu_cmd_sink(
     void *user
 ) {
     (void)user;
-    /* Guard against stock 0x01F35148 NULL-dereferencing *(0x01B07E7C) if menu closed mid-loop */
-    if (*(const volatile uint8_t *)PRO_MENU_OPEN_BYTE_ADDR == 0u ||
-        !pro_touch_valid_tbl_addr(*(const volatile uint32_t *)PRO_MENU_CTX_PTR_ADDR)) {
-        return 0u;
-    }
     typedef uint32_t (*ui_menu_cmd_fn)(uint32_t, uint32_t, uint32_t, uint32_t);
     return ((ui_menu_cmd_fn)PRO_UI_MENU_CMD_FN_ADDR)(cmd_id, a1, a2, a3);
+}
+
+/* The list may have changed while the command ran: then no row is the one that was tapped. */
+static uint32_t pro_touch_live_row(void *table) {
+    return UI32(PRO_MENU_CTX_PTR_ADDR) == (uint32_t)(uintptr_t)table ? UI32(PRO_MENU_CTX_PTR_ADDR + 8u) : 0xFFFFFFFFu;
+}
+#endif
+
+#if defined(__arm__)
+/* The lines in MY MENU, as stock's own test for its tab counts them (0x02174F6C). It only reads settings. */
+static uint32_t pro_touch_my_lines(void) {
+    return ((uint32_t (*)(uint32_t))0x01F3596Cu)(((uint32_t (*)(uint32_t))0x01023130u)(0x3A9u));
+}
+
+/* MY MENU SETTING is one screen for all it does. Stock's state in SET UP says what: 4 choosing a line, with tabs of its own,
+ * 5 and 7 the place for it, 6 and 8 which one to move or remove. The question after 8 is a list below that one. */
+static void pro_touch_my_setting(uint32_t owner, uint32_t root, ProTouchLiveMenuCtx *c) {
+    const uint32_t state = UI16(0x02D6A89Cu), below = root && UI8(root + 2u) == 5u;
+    c->top    = UI32(PRO_MENU_CTX_PTR_ADDR + 0x0Cu) / 8u * 8u;
+    c->level  = 2u;
+    c->picker = 2u;
+    if (state != 4u) {
+        c->kind = state & 1u ? PRO_TOUCH_PLACE : PRO_TOUCH_FULL;
+        if (!below) return;
+        c->kind   = PRO_TOUCH_POPUP;                 /* CANCEL, REMOVE: keys only, beside it is BACK */
+        c->beside = 1u;
+        return;
+    }
+    const uint32_t *e = (const uint32_t *)(uintptr_t)UI32((below ? root : owner) + 0x14u);
+    c->kind      = PRO_TOUCH_PAGE;
+    c->level     = below;
+    c->picker    = 1u;
+    c->setup_tab = 99u;
+    c->tab       = c->row;
+    for (; c->tabs < 8u && e[2u * c->tabs] != 0x7FFFFFFEu; ++c->tabs)
+        if (e[2u * c->tabs + 1u] == owner) c->tab = c->tabs;
+}
+
+/* How the open list is drawn and where its cursor is, all from stock's own tables and its live menu state. */
+static void pro_touch_context(uint32_t owner, uint32_t mode, uint32_t tap, ProTouchLiveMenuCtx *c) {
+    *c = (ProTouchLiveMenuCtx){0};
+    c->touch_mode  = mode;
+    c->menu_handle = UI16(owner);
+    c->row         = UI32(PRO_MENU_CTX_PTR_ADDR + 0x08u);
+    c->visible     = UI32(PRO_MENU_CTX_PTR_ADDR + 0x10u);
+    c->entries     = UI32(PRO_MENU_CTX_PTR_ADDR + 0x18u);
+    c->state       = (const uint8_t *)(uintptr_t)(PRO_MENU_CTX_PTR_ADDR + 0x20u);
+    c->rows        = 8u;
+    c->lifted      = !(UI8(UI_TP + 0x2Cu) & 0x80u);
+    c->row_now     = pro_touch_live_row;
+    if (c->entries > 256u) c->entries = 0u;
+    const uint32_t scr = pro_touch_list_scr(UI16(0x01CC6424u)), top = pro_touch_root(owner);
+    const uint32_t type = UI8(owner + 2u), root = UI32(owner + 0x10u), eight = UI32(owner + 8u) == 8u;
+    const uint32_t up = root ? UI32(root + 0x10u) : 0u;
+    if (!scr || !top) return;                        /* keys only */
+    const uint32_t danger = pro_touch_danger(owner);
+    if (danger && (k_touch_screens[scr - 1u].kind != UI_ROWS || type == 4u)) return;     /* never, whatever screen it stands on */
+    const uint32_t kind = k_touch_screens[scr - 1u].kind;
+    if (kind == PRO_TOUCH_GRID) {
+        if (type == 2u && (c->entries == 16u || c->entries == 12u || c->entries == 8u || c->entries == 4u)) c->kind = PRO_TOUCH_GRID;
+        return;
+    }
+    if (kind == PRO_TOUCH_PLACE) { pro_touch_my_setting(owner, root, c); return; }
+    if (kind == PRO_TOUCH_FULL) {
+        if ((type != 8u && type != 10u) || !eight) return;
+        c->kind  = PRO_TOUCH_FULL;
+        c->level = 2u;
+        c->boxes = type == 8u;
+        c->top   = UI32(PRO_MENU_CTX_PTR_ADDR + 0x0Cu) / 8u * 8u;
+        return;
+    }
+    if (kind == PRO_TOUCH_LIST) {
+        c->kind     = PRO_TOUCH_LIST;
+        c->level    = 2u;
+        c->split[0] = 4u * k_touch_screens[scr - 1u].split0;
+        c->ends     = k_touch_screens[scr - 1u].mid;
+        c->rows     = UI32(owner + 8u);              /* five where words of help stand below them */
+        if (c->rows - 1u > 7u) c->rows = 8u;
+        c->top      = UI32(PRO_MENU_CTX_PTR_ADDR + 0x0Cu) / c->rows * c->rows;
+        return;
+    }
+    if (kind != UI_ROWS || type == 4u) {
+        /* Columns: each is a list of its own below the one that holds them. A list drawn as columns on a screen that is
+         * not in the table still takes drags, OK and BACK. */
+        if (type != 4u && type != 5u) return;
+        c->kind     = type == 4u ? PRO_TOUCH_COLUMN : PRO_TOUCH_SLIDER;
+        c->level    = 2u;
+        c->mid      = 4u * k_touch_screens[scr - 1u].mid;
+        c->split[0] = 4u * k_touch_screens[scr - 1u].split0;
+        c->split[1] = 4u * k_touch_screens[scr - 1u].split1;
+        c->ends     = k_touch_screens[scr - 1u].scr == 0x497u;
+        const uint32_t *e = root ? (const uint32_t *)(uintptr_t)UI32(root + 0x14u) : (const uint32_t *)0;
+        for (uint32_t i = 0u; e && i < 8u && e[2u * i] != 0x7FFFFFFEu; ++i)
+            if (e[2u * i + 1u] == owner) c->tab = i;
+        return;
+    }
+    if (!root) {
+        c->kind = top == 0x0151F210u ? PRO_TOUCH_KEYS_ONLY : PRO_TOUCH_PAGE;
+        c->tab  = c->row;
+    } else if (!up && top != 0x0151F210u) {
+        c->kind  = type == 0u && eight ? PRO_TOUCH_PAGE : PRO_TOUCH_KEYS_ONLY;
+        c->level = 1u;
+    } else {
+        /* A list of values keeps the id of the page it is drawn over. A page has an id of its own.
+         * MY MENU, number 0x62 or for movies 0x69, holds lists of other pages. They keep those pages' numbers, 0x5D to 0x68. */
+        c->level = 2u;
+        const uint32_t item = UI16(owner + 4u), play = root == UI_PLAY_ROOT + 0x20u;     /* right below its page. SET UP's lists hang there too */
+        const uint32_t mine = !up || UI16(root) == 0x62u || UI16(root) == 0x69u;
+        /* Four lists of the movie page 0x66 keep 0x5E, the number of the photo page they are copied from. */
+        const uint32_t over = !mine && UI16(root) != 0x66u ? UI16(root) == c->menu_handle || (play && pro_touch_play_value(item)) : c->menu_handle - 0x5Du < 12u;
+        if (type == 3u)
+            c->kind = over ? PRO_TOUCH_WHEEL : PRO_TOUCH_KEYS_ONLY;
+        else if (type == 0u || type == 8u)
+            c->kind = over ? up && UI16(up) == c->menu_handle ? PRO_TOUCH_KEYS_ONLY : PRO_TOUCH_POPUP : eight ? PRO_TOUCH_FULL : PRO_TOUCH_KEYS_ONLY;
+        else
+            c->kind = PRO_TOUCH_KEYS_ONLY;
+        if (play && c->kind == PRO_TOUCH_FULL) c->kind = PRO_TOUCH_KEYS_ONLY;
+        c->left_sets = c->kind == PRO_TOUCH_WHEEL && item - 0x3D7u < 2u;
+        if (c->kind == PRO_TOUCH_FULL)               /* COMMAND DIAL SETTING looks like the list of the Fn buttons */
+            c->split[0] = item == 0x320u ? 740u : 4u * k_touch_screens[scr - 1u].split0;
+        c->beside = over && c->kind != PRO_TOUCH_KEYS_ONLY && play && !pro_touch_play_value(item);
+    }
+    if (danger) {                                    /* at most BACK beside the list */
+        c->beside = c->kind == PRO_TOUCH_POPUP;
+        if (!c->beside) { c->kind = PRO_TOUCH_KEYS_ONLY; return; }
+    }
+    if (c->level < 2u && c->kind == PRO_TOUCH_PAGE) {
+        /* The last entry shows only while a custom setting is edited, by stock's own flag (its test at 0x02174F8C), and then
+         * in the place of MY MENU. Playback has no such entry. SET UP is the entry with value 0x117. */
+        const uint32_t *e = (const uint32_t *)(uintptr_t)UI32((root ? root : owner) + 0x14u);
+        const uint32_t edit = top != UI_PLAY_ROOT && UI8(0x01CC4317u) == 1u;
+        for (; c->tabs < 16u && e[2u * c->tabs] != 0x7FFFFFFEu; ++c->tabs) {
+            if (e[2u * c->tabs + 1u] == owner) c->tab = c->tabs;
+            if (e[2u * c->tabs] == 0x117u) c->setup_tab = c->tabs;
+            /* Only an empty MY MENU is greyed. The states in the menu say nothing here: they are the page's while the
+             * cursor is in one, and 3 for the group that is not shown. So stock's own count of its lines is asked. */
+            if (tap && !edit && e[2u * c->tabs] == 0x114u && !pro_touch_my_lines()) c->greyed_tabs |= 1u << c->tabs;
+        }
+        if (c->tabs && top != UI_PLAY_ROOT) --c->tabs;
+        if (edit && c->tab == c->tabs) --c->tab;
+    }
+    if (c->kind != PRO_TOUCH_POPUP)                  /* pages are fixed, only a popup slides */
+        c->top = UI32(PRO_MENU_CTX_PTR_ADDR + 0x0Cu) / 8u * 8u;
+    else
+        c->top = c->visible > 8u ? UI32(PRO_MENU_CTX_PTR_ADDR + 0x14u) : 0u;
+}
+
+/* What still follows a tap: the same key again, OK on the value it chose, or the rest of the way to a tab. Only stock's
+ * screen task uses it. */
+static struct {
+    uint32_t list, since, sent;
+    uint8_t key, up;         /* up: the key to let go */
+    uint8_t more, ok;        /* the same key that often again. ok: the key that sets the value */
+    uint8_t row, tab;        /* the value that ok is for, or the tab to go to */
+    uint8_t tries;           /* how often the last key was sent */
+    uint8_t later;           /* a tap that came while SET UP was opening, and where */
+    uint16_t x, y;
+    uint8_t then, thens;     /* another key after that, so often */
+    uint8_t moves, was;      /* the key moves the cursor, which was here. Until it has, stock did not take the key */
+    uint32_t cards;          /* the status of both cards at the tap */
+} g_pro_touch_next;
+
+/* What stock compares and stores before it reports a card that came, went or failed (0x02346C00): two bytes per slot. */
+static uint32_t pro_touch_cards(void) {
+    const uint32_t m = UI32(0x02A44A04u);
+    return m ? UI8(m + 0x40u) | UI8(m + 0x43u) << 8 | UI8(m + 0x90u) << 16 | (uint32_t)UI8(m + 0x93u) << 24 : 0u;
+}
+
+static void pro_touch_follow(uint32_t list, uint32_t r, const ProTouchLiveMenuCtx *c) {
+    g_pro_touch_next.key   = (uint8_t)PRO_TOUCH_KEY(r);
+    g_pro_touch_next.up    = g_pro_touch_next.key;
+    g_pro_touch_next.ok    = !(r & PRO_TOUCH_THEN_OK) ? 0u : c->left_sets ? PRO_EV_KEY_8DIR_L : PRO_EV_KEY_EXE_OK;
+    g_pro_touch_next.tab   = (r & 0x400u) ? (uint8_t)(r >> 16) : 0u;
+    /* The entry that OK is for. For a tab, the one the key is pressed on: SET UP, or its neighbour on the way there. */
+    g_pro_touch_next.row   = (uint8_t)(!(r & 0x400u) ? r >> 16 : c->tab == c->setup_tab ? c->tab : c->tab < c->setup_tab ? c->setup_tab - 1u : c->setup_tab + 1u);
+    g_pro_touch_next.more  = (uint8_t)(r >> 12 & 7u);
+    g_pro_touch_next.then  = (uint8_t)(r >> 16);
+    g_pro_touch_next.thens = (r & 0x800u) ? (uint8_t)(r >> 24) : 0u;
+    g_pro_touch_next.since = g_pro_touch_next.sent = UI32(UI_TICK);
+    g_pro_touch_next.cards = pro_touch_cards();
+    g_pro_touch_next.tries = 0u;
+    g_pro_touch_next.was   = (uint8_t)UI32(PRO_MENU_CTX_PTR_ADDR + 8u);
+    g_pro_touch_next.moves = c->kind >= PRO_TOUCH_POPUP && c->kind < PRO_TOUCH_COLUMN &&
+                             (g_pro_touch_next.key == PRO_EV_KEY_8DIR_U || g_pro_touch_next.key == PRO_EV_KEY_8DIR_D);
+    g_pro_touch_next.list  = g_pro_touch_next.ok || g_pro_touch_next.tab || g_pro_touch_next.more || g_pro_touch_next.thens || g_pro_touch_next.moves ? list : 0u;
+}
+
+/* The next event of stock's screen task, or -50 when none came for ms. The same call on the same mailbox as stock's own
+ * read at 0x021F856C, which has no limit, and the same copying after it. */
+static int32_t pro_touch_wait(uint32_t *ev, uint32_t *sub, uint32_t *payload, int32_t ms) {
+    uint32_t m[3] = { 0u, 0u, 0x03362048u };
+    const int32_t r = ((int32_t (*)(uint32_t, uint32_t *, int32_t))0x012B6EE8u)(1u, m, ms);
+    if (r) return r;
+    *ev  = UI32(0x03362048u);
+    *sub = UI32(0x0336204Cu);
+    if (*ev == 0x8044u) *(volatile uint32_t *)(uintptr_t)0x019F975Cu += 1u;
+    for (uint32_t i = 0u; i < 12u; ++i) payload[i] = UI32(0x03362050u + 4u * i);
+    return 0;
+}
+
+#define UI_OVER 0xFFFFu
+
+/* A tap on the list that is open now, and what has to follow it. */
+static uint32_t pro_touch_act(ProTouchUiLiveState *st, uint32_t r, uint32_t owner, uint32_t mode, ProTouchLiveMenuCtx *c) {
+    const uint32_t tbl = UI32(PRO_MENU_CTX_PTR_ADDR);
+    if (r == PRO_TOUCH_AGAIN) {                      /* the tap was on a row while the cursor stood in the tabs */
+        r = 0u;
+        if (tbl != owner && pro_touch_screen() == tbl) {
+            pro_touch_context(tbl, mode, 0u, c);
+            c->entered = 1u;
+            if (c->kind == PRO_TOUCH_PAGE && c->level == 1u)
+                r = pro_touch_tap(st, c, st->from_x, st->from_y, 0u, pro_touch_live_ui_menu_cmd_sink, (void *)(uintptr_t)tbl);
+        }
+    }
+    if (r) pro_touch_follow(tbl, r, c);
+    return PRO_TOUCH_KEY(r);
+}
+
+/* The key that has to come next. 0: none yet, wait. UI_OVER: it is over. */
+static uint32_t pro_touch_next_key(void) {
+    const uint32_t tbl = UI32(PRO_MENU_CTX_PTR_ADDR), passed = UI32(UI_TICK) - g_pro_touch_next.sent;
+    if ((g_pro_touch_next.later || g_pro_touch_next.tab) && pro_touch_opening()) return 0u;
+    if (g_pro_touch_next.later) {
+        const uint32_t now = pro_touch_screen();
+        if (now == PRO_TOUCH_NOBODY && pro_touch_in_setup()) return 0u;
+        g_pro_touch_next.later = 0u;
+        ProTouchUiLiveState *const st = &g_pro_touch_ui_live;
+        ProTouchLiveMenuCtx c;
+        if (now <= PRO_TOUCH_NOBODY || !pro_touch_in_setup()) return UI_OVER;      /* something else opened: not what was tapped */
+        pro_touch_context(tbl, pro_touch_mode(), 1u, &c);
+        if (c.kind != PRO_TOUCH_PAGE && c.kind != PRO_TOUCH_FULL) return UI_OVER;
+        st->from_x = g_pro_touch_next.x;
+        st->from_y = g_pro_touch_next.y;
+        const uint32_t r = pro_touch_tap(st, &c, st->from_x, st->from_y, 0u, pro_touch_live_ui_menu_cmd_sink, (void *)(uintptr_t)tbl);
+        /* MENU/OK leads back into a list of SET UP. The finger did not see it: a row is marked, no key is sent */
+        if (c.kind == PRO_TOUCH_FULL && PRO_TOUCH_KEY(r)) return UI_OVER;
+        const uint32_t key = pro_touch_act(st, r, tbl, pro_touch_mode(), &c);
+        return key ? key : UI_OVER;
+    }
+    /* On the way to a tab the page is closed for a moment before stock says that SET UP is coming. */
+    if (UI8(PRO_MENU_OPEN_BYTE_ADDR) == 0u) return g_pro_touch_next.tab ? 0u : UI_OVER;
+    if (g_pro_touch_next.tab) {
+        /* The key has moved the cursor to the tab beside. Wait until that one stands. */
+        if (pro_touch_screen() != tbl) return 0u;
+        ProTouchLiveMenuCtx c;
+        pro_touch_context(tbl, 1u, 1u, &c);
+        if (c.kind != PRO_TOUCH_PAGE || c.tab == g_pro_touch_next.row || pro_touch_in_setup() != (c.tab == c.setup_tab)) return 0u;
+        const uint32_t r = pro_touch_tab(&g_pro_touch_ui_live, &c, (int32_t)g_pro_touch_next.tab - 1, pro_touch_live_ui_menu_cmd_sink, (void *)(uintptr_t)tbl);
+        pro_touch_follow(tbl, r, &c);
+        return r ? PRO_TOUCH_KEY(r) : UI_OVER;
+    }
+    if (tbl != g_pro_touch_next.list || pro_touch_screen() != tbl) return UI_OVER;    /* closed, or a question stands before it */
+    if (g_pro_touch_next.more || g_pro_touch_next.thens) {
+        if (passed < 6u) return 0u;
+        if (!g_pro_touch_next.more) {
+            g_pro_touch_next.key   = g_pro_touch_next.then;
+            g_pro_touch_next.more  = g_pro_touch_next.thens;
+            g_pro_touch_next.thens = 0u;
+        }
+        --g_pro_touch_next.more;
+        g_pro_touch_next.since = UI32(UI_TICK);
+        return g_pro_touch_next.key;
+    }
+    const uint32_t row = UI32(PRO_MENU_CTX_PTR_ADDR + 8u);
+    uint32_t key = g_pro_touch_next.key;
+    if (!g_pro_touch_next.moves || row != g_pro_touch_next.was) {
+        if (g_pro_touch_next.moves) g_pro_touch_next.moves = g_pro_touch_next.tries = 0u;
+        if (row != g_pro_touch_next.row || !g_pro_touch_next.ok) return UI_OVER;
+        key = g_pro_touch_next.ok;
+    }
+    if (g_pro_touch_next.tries && passed < 6u) return 0u;      /* 60 ms before the same key again */
+    if (g_pro_touch_next.tries++ > 3u) return UI_OVER;
+    return key;
+}
+
+/* The few events that may pass while a tap waits, by the names stock has for them at 0x01044800 and 0x01074000. All others
+ * end it: keys, power, battery, heat, sleep, cards, doors, lens, Playback, and every number that is not known here. */
+static uint32_t pro_touch_passes(uint32_t ev) {
+    const uint32_t tab = g_pro_touch_next.tab, value = !tab && !g_pro_touch_next.later;
+    return ev == 0x8029u || ev == 0x8053u ||         /* COMPLETE, ACCEPT: SET UP has opened, a page has changed */
+           ev == 0x8044u || ev == 0x8046u ||         /* UPDATE_REC, UPDATE_SYS: draw again */
+           /* A new value: stock draws again and takes no OK meanwhile. UPDATE_MEDIA: the number of photos left, but
+            * also a card that comes, goes or fails (0x023469B0). Then the tap is over. TIMING_POWER_SAVE_NONOPE_OFF: a setting was
+            * changed, so the camera is not idle (0x020CD1A4) */
+           (value && (ev == 0xA0BCu || (ev == 0x8045u && pro_touch_cards() == g_pro_touch_next.cards))) ||
+           (tab && ev == 0xA005u) ||                 /* MODECHG: only on the way to a tab, from or to SET UP */
+           ev - PRO_EV_TP_GESTURE_UNTOUCH <= PRO_EV_TP_GESTURE_PINCH_END - PRO_EV_TP_GESTURE_UNTOUCH;     /* a new tap takes its place */
+}
+
+/* Before stock waits for its next event. A key is two events for stock, the second with 0x800 when it is let go. While one
+ * is held stock takes no other. So ours is let go at once. A key that still has to follow waits until stock had nothing
+ * else to do for 20 ms, or for 30 ms: in movie mode there is always something. Stock also takes no key for some 50 ms after
+ * a new film, not from its own buttons either. So the arrow is sent again until the cursor has moved, and OK until the
+ * list has closed, at most four times and only on the same value of the same list.
+ * Returns 0: wait as stock does. 1: ours. 2: an event of stock's. */
+uint32_t gfx_pro_touch_ui_next(uint32_t *ev, uint32_t *sub, uint32_t *payload) {
+    if (g_pro_touch_next.up) {
+        pro_touch_swallow_event(ev, sub, payload);
+        *ev = 0x800u | g_pro_touch_next.up;
+        g_pro_touch_next.up = 0u;
+        return 1u;
+    }
+    if (g_pro_touch_next.list == 0u) return 0u;
+    for (uint32_t due = UI32(UI_TICK) - g_pro_touch_next.sent >= 3u;
+         UI32(UI_TICK) - g_pro_touch_next.since <= (g_pro_touch_next.later || g_pro_touch_next.tab ? 500u : 100u); due = 1u) {
+        const uint32_t key = due ? pro_touch_next_key() : 0u;
+        if (key == UI_OVER) break;
+        if (key) {
+            pro_touch_swallow_event(ev, sub, payload);        /* an empty event, then the key */
+            *ev = key;
+            g_pro_touch_next.up   = (uint8_t)key;
+            g_pro_touch_next.sent = UI32(UI_TICK);
+            if (key == PRO_EV_KEY_EXE_OK || key == PRO_EV_KEY_8DIR_L) g_pro_touch_ui_live.quiet = UI32(UI_TICK);
+            return 1u;
+        }
+        const int32_t w = pro_touch_wait(ev, sub, payload, 20);
+        if (w == 0) {
+            if (!pro_touch_passes(*ev)) {      /* stock has something else to do: the tap is over */
+                g_pro_touch_next.list  = 0u;
+                g_pro_touch_next.later = 0u;
+            }
+            return 2u;
+        }
+        if (w != -50) break;
+    }
+    g_pro_touch_next.list  = 0u;                     /* after a second it is not what the finger meant. SET UP has five */
+    g_pro_touch_next.later = 0u;
+    return 0u;
 }
 #endif
 
@@ -1791,129 +1968,97 @@ void gfx_pro_hook_touch_ui_recv(
     if (!ev_id_ptr || !ev_sub_ptr || !ev_payload_ptr) return;
 
 #if defined(__arm__)
-    uint32_t ev_id = *ev_id_ptr;
-    if (ev_id < PRO_EV_TP_GESTURE_UNTOUCH || ev_id > PRO_EV_TP_GESTURE_PINCH_END) {
-        if (ev_id == PRO_EV_KEY_EXE_OK || ev_id == PRO_EV_KEY_DISP_BACK ||
-            (ev_id >= PRO_EV_KEY_8DIR_U && ev_id <= PRO_EV_KEY_8DIR_PUSH)) {
-            pro_touch_ui_reset_drag(&g_pro_touch_ui_live);
-        }
-        return;
-    }
+    const uint32_t ev_id = *ev_id_ptr;
+    /* Keys, timers and power-off leave here. Nothing above or in this line writes memory. */
+    if (ev_id < PRO_EV_TP_GESTURE_UNTOUCH || ev_id > PRO_EV_TP_GESTURE_PINCH_END) return;
 
-    const uint8_t open_flag  = *(const volatile uint8_t *)PRO_MENU_OPEN_BYTE_ADDR;
-    const uint32_t tbl_addr  = *(const volatile uint32_t *)PRO_MENU_CTX_PTR_ADDR;
-    const uint32_t ui_mode   = *(const volatile uint8_t *)0x01CBFC98u;
-    const uint32_t scr_no    = *(const volatile uint16_t *)0x01CC6424u;
-    const uint32_t in_menu_scr = pro_touch_is_settings_or_menu_scr(ui_mode, scr_no);
-    const uint32_t valid_tbl = pro_touch_valid_tbl_addr(tbl_addr);
-    const uint32_t is_qmenu  = (scr_no == 0x0456u ||
-                                (open_flag != 0u && valid_tbl && *(const volatile uint8_t *)(tbl_addr + 2u) == 2u))
-                               ? 1u : 0u;
+    const uint32_t mode = pro_touch_mode();
+    if (mode == 0u) return;                          /* OFF: stock's event as it came */
 
-    /* Never let Rear LCD taps pass through to Live View Touch-AF while ANY full-screen
-     * menu or Settings screen is active (even if touch_mode == 0 or open_flag lags 0
-     * during ui_mode==5 SETUP transitions!). Leave stock Q-Menu touch untouched. */
-    uint32_t touch_mode = 0u;
-    if (gfx_pro_native_menus_get_touch_menu != (uint32_t (*)(void))0) {
-        touch_mode = gfx_pro_native_menus_get_touch_menu();
-    }
-    if (touch_mode == 0u) {
-        if (!is_qmenu && (in_menu_scr || (open_flag != 0u && valid_tbl))) {
-            pro_touch_ui_reset_drag(&g_pro_touch_ui_live);
+    ProTouchUiLiveState *const st = &g_pro_touch_ui_live;
+    const uint32_t now = pro_touch_screen();
+    st->touch_hits++;
+    const uint32_t owner = pro_touch_ui_owner(st, ev_payload_ptr[0]);
+    if (owner == 0u) {
+        /* Stock's from the first contact on. Under a menu it only learns that the finger is gone. */
+        if (ev_id != PRO_EV_TP_GESTURE_UNTOUCH && (now || UI8(PRO_TP_ENABLE_BYTE_ADDR) == 0u))
             pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
-        }
         return;
     }
 
-    if (open_flag == 0u || !valid_tbl) {
-        pro_touch_ui_reset_drag(&g_pro_touch_ui_live);
-        /* Swallow taps during Settings/menu transitions (ui_mode==5 / scr=0x04xx / 0x0112)
-         * AND stale post-close events when stock TOUCH SCREEN SETTING is OFF. */
-        if (in_menu_scr ||
-            (*(const volatile uint8_t *)PRO_TP_ENABLE_BYTE_ADDR == 0u &&
-             ev_id != PRO_EV_TP_GESTURE_UNTOUCH)) {
-            pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
+    if (owner == PRO_TOUCH_LATER) {                  /* only a tap waits until SET UP stands, and only the last one */
+        const uint32_t id = ev_payload_ptr[0], x = ev_payload_ptr[1], y = ev_payload_ptr[2];
+        const uint32_t used = st->moved && st->moved_id == (uint16_t)id;
+        if (!used && ev_id != PRO_EV_TP_GESTURE_PRESS) {
+            if (ev_id <= PRO_EV_TP_GESTURE_DOUBLETAP && ev_id != PRO_EV_TP_GESTURE_LONGPRESS && !pro_touch_evf()) {
+                g_pro_touch_next.x     = (uint16_t)x;
+                g_pro_touch_next.y     = (uint16_t)y;
+                g_pro_touch_next.tab   = g_pro_touch_next.more = g_pro_touch_next.thens = g_pro_touch_next.ok = g_pro_touch_next.moves = 0u;
+                g_pro_touch_next.later = 1u;
+                g_pro_touch_next.list  = PRO_TOUCH_LATER;
+                g_pro_touch_next.since = g_pro_touch_next.sent = UI32(UI_TICK);
+            }
+            st->moved    = 1u;                       /* this finger has said what it had to */
+            st->moved_id = (uint16_t)id;
         }
+        pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
         return;
     }
 
-    /* When EVF eye-sensor switches LCDC1 output to EVF (1280x960), suppress Rear LCD menu taps */
-    const uint32_t src_sz = *(const volatile uint32_t *)(PRO_LCDC1_MMIO_BASE + PRO_LCDC1_SRC_SIZE_OFF);
-    if ((src_sz & 0xFFFu) == 1280u && ((src_sz >> 16) & 0xFFFu) == 960u) {
-        pro_touch_ui_reset_drag(&g_pro_touch_ui_live);
-        if (!is_qmenu) {
-            pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
+    uint32_t r = 0u;
+    if (owner == now && owner != PRO_TOUCH_NOBODY && !pro_touch_evf()) {
+        ProTouchLiveMenuCtx c;
+        pro_touch_context(owner, mode, ev_id != PRO_EV_TP_GESTURE_DRAG, &c);
+        if (ev_id == PRO_EV_TP_GESTURE_DRAG && g_pro_touch_next.list == owner && g_pro_touch_next.moves && c.row == g_pro_touch_next.was &&
+            UI32(UI_TICK) - g_pro_touch_next.since <= 100u) {
+            pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);    /* the row before is still on its way. The finger's next point counts */
+            return;
         }
-        return;
+        r = gfx_pro_touch_ui_dispatch_event(st, ev_id, ev_payload_ptr, &c, pro_touch_live_ui_menu_cmd_sink, (void *)(uintptr_t)owner);
+        r = pro_touch_act(st, r, owner, mode, &c);
     }
-
-    /* Query live stock menu descriptor via 0x010223E4 (supports both root and child submenus!) */
-    uint32_t info_words[11];
-    for (uint32_t i = 0u; i < 11u; ++i) info_words[i] = 0u;
-    const uint8_t *info_buf = (const uint8_t *)(const void *)info_words;
-    typedef uint32_t (*menu_get_info_fn)(void *);
-    uint32_t ok = ((menu_get_info_fn)PRO_MENU_GET_INFO_FN_ADDR)(info_words);
-
-    uint32_t ipp = *(const volatile uint32_t *)(tbl_addr + 8u);
-    uint32_t items_per_page = (ipp >= 1u && ipp <= 12u) ? ipp : 8u;
-
-    /* Prefer info_buf+0x20 when valid; else fallback to verified total_items @ 0x01B07E7C+0x10 (0x010224e0) */
-    uint32_t total_items = ok ? (*(const uint32_t *)(const void *)(info_buf + 0x20u)) : 0u;
-    if (total_items == 0u || total_items > 256u) {
-        uint32_t raw_tot = *(const volatile uint32_t *)(PRO_MENU_CTX_PTR_ADDR + 0x10u);
-        total_items = (raw_tot <= 256u) ? raw_tot : 0u;
+    const uint32_t key = PRO_TOUCH_KEY(r);
+    pro_touch_swallow_event(ev_id_ptr, ev_sub_ptr, ev_payload_ptr);
+    if (key) {
+        *ev_id_ptr = key;
+        if (key == PRO_EV_KEY_EXE_OK || key == PRO_EV_KEY_DISP_BACK) st->quiet = UI32(UI_TICK);   /* the screen changes */
     }
-
-    ProTouchLiveMenuCtx ctx;
-    ctx.touch_mode     = touch_mode;
-    ctx.menu_open      = 1u;
-    ctx.is_child       = ok ? (uint32_t)info_buf[0] : 0u;
-    ctx.menu_handle    = ok ? (uint32_t)(*(const uint16_t *)(const void *)(info_buf + 2u))
-                            : (uint32_t)(*(const volatile uint16_t *)tbl_addr);
-    ctx.menu_type      = ok ? (uint32_t)info_buf[4]
-                            : (uint32_t)(*(const volatile uint8_t *)(tbl_addr + 2u));
-    ctx.cur_idx        = ok ? (*(const uint32_t *)(const void *)(info_buf + 0x18u))
-                            : (*(const volatile uint32_t *)(PRO_MENU_CTX_PTR_ADDR + 0x08u));
-    ctx.items_per_page = items_per_page;
-    ctx.page_top       = (ctx.cur_idx / items_per_page) * items_per_page;
-    ctx.total_items    = total_items;
-
-    (void)gfx_pro_touch_ui_dispatch_event(
-        &g_pro_touch_ui_live,
-        ev_id_ptr,
-        ev_sub_ptr,
-        ev_payload_ptr,
-        &ctx,
-        pro_touch_live_ui_menu_cmd_sink,
-        (void *)0
-    );
-#else
-    (void)ev_id_ptr;
-    (void)ev_sub_ptr;
-    (void)ev_payload_ptr;
 #endif
 }
 
 uint32_t gfx_pro_hook_tp_gate(void) {
 #if defined(__arm__)
-    /* Fast path: stock TOUCH SCREEN SETTING is already ON -> leave TSK_TOUCHPANEL untouched. */
-    if (*(const volatile uint8_t *)PRO_TP_ENABLE_BYTE_ADDR != 0u) {
+    if (pro_touch_mode() == 0u) {                    /* OFF: stock's own answer, and nothing else */
+        if (g_pro_tp_gate_forced) g_pro_tp_gate_forced = 0u;
+        return UI8(PRO_TP_ENABLE_BYTE_ADDR);
+    }
+    const uint32_t now = pro_touch_screen();
+    {
+        for (uint32_t f = 0u; f < 2u; ++f) {
+            const uint32_t tp = UI_TP + 12u * f;
+            /* Stock keeps a quick tap back for 0.3 s, in case it becomes a double tap. With 0 here, its own code sends it at
+             * once. Only for a touch that began on a list, just as it lifts, and while a list is still shown: in Live View
+             * the wait stays. Stock copies the word anew for every touch. */
+            if (UI8(tp + 0x32u) == 3u && now > PRO_TOUCH_NOBODY &&
+                pro_touch_ui_owner(&g_pro_touch_ui_live, UI32(tp + 0x34u)) > PRO_TOUCH_NOBODY)
+                *(volatile uint32_t *)(uintptr_t)UI_TP_TWICE = 0u;
+            if (UI8(tp + 0x32u) != 1u) continue;
+            /* Shortly after OK or BACK a new touch still means the screen that is going away. */
+            const uint32_t late = UI32(UI_TICK) - g_pro_touch_ui_live.quiet < (now ? UI_QUIET_IN : UI_QUIET), other = UI_TP + 12u * (1u - f);
+            pro_touch_ui_contact(&g_pro_touch_ui_live, UI32(tp + 0x34u),
+                                 UI8(other + 0x32u) - 1u < 2u ? UI32(other + 0x34u) : 0u,
+                                 late || (now && (f || pro_touch_palm(UI16(tp + 0x2Eu), UI16(tp + 0x30u)))) ? PRO_TOUCH_NOBODY :
+                                 now == PRO_TOUCH_NOBODY && pro_touch_opening() ? PRO_TOUCH_LATER : now);
+        }
+    }
+
+    /* Stock TOUCH SCREEN SETTING is ON -> leave TSK_TOUCHPANEL untouched. */
+    if (UI8(PRO_TP_ENABLE_BYTE_ADDR) != 0u) {
         g_pro_tp_gate_forced = 0u;
         return 1u;
     }
 
-    uint32_t touch_mode = 0u;
-    if (gfx_pro_native_menus_get_touch_menu != (uint32_t (*)(void))0) {
-        touch_mode = gfx_pro_native_menus_get_touch_menu();
-    }
-    const uint8_t open_flag = *(const volatile uint8_t *)PRO_MENU_OPEN_BYTE_ADDR;
-    const uint32_t tbl_addr = *(const volatile uint32_t *)PRO_MENU_CTX_PTR_ADDR;
-    const uint32_t src_sz   = *(const volatile uint32_t *)(PRO_LCDC1_MMIO_BASE + PRO_LCDC1_SRC_SIZE_OFF);
-    const uint32_t is_evf   = ((src_sz & 0xFFFu) == 1280u && ((src_sz >> 16) & 0xFFFu) == 960u) ? 1u : 0u;
-
-    if (touch_mode != 0u && open_flag != 0u && is_evf == 0u &&
-        pro_touch_valid_tbl_addr(tbl_addr) &&
-        *(const volatile uint8_t *)(tbl_addr + 2u) != 2u) { /* skip horizontal Q-Menu */
+    if (now > PRO_TOUCH_NOBODY && !pro_touch_evf()) {
         if (g_pro_tp_gate_forced == 0u) {
             /* Clear stale gesture state on 0 -> 1 transition (pure leaf @ 0x0124FC70). */
             g_pro_tp_gate_forced = 1u;
@@ -1935,11 +2080,19 @@ __attribute__((naked)) uint32_t gfx_pro_tramp_touch_ui_recv(uint32_t *req) {
     __asm__ volatile(
         "push {r4, lr}\n\t"
         "mov  r4, r0\n\t"
+        "ldr  r0, [r4, #4]\n\t"
+        "ldr  r1, [r4, #8]\n\t"
+        "ldr  r2, [r4, #12]\n\t"
+        "bl   gfx_pro_touch_ui_next\n\t"
+        "cmp  r0, #0\n\t"
+        "bne  2f\n\t"
+        "mov  r0, r4\n\t"
         "movw r12, #0x856c\n\t"
         "movt r12, #0x021f\n\t"
         "blx  r12\n\t"
         "cmp  r0, #0\n\t"
         "bne  1f\n\t"
+        "2:\n\t"
         "ldr  r0, [r4, #4]\n\t"
         "ldr  r1, [r4, #8]\n\t"
         "ldr  r2, [r4, #12]\n\t"

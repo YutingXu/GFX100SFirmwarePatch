@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "pro_stock_capture_turbo.h"
 #if defined(__arm__)
 #include "pro_hw_diag_log.h"

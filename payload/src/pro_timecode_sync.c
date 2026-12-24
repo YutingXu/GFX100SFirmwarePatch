@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S Pro v0.1 — Timecode Engine Implementation
  *
@@ -7,6 +8,8 @@
  */
 
 #include "pro_timecode_sync.h"
+#include "pro_ab_slots.h"
+#include "pro_native_menus.h"
 
 /* ============================================================================
  * 1. Frame Rate & SMPTE 29.97 Drop-Frame Helpers (Zero 64-bit Div)
@@ -255,7 +258,7 @@ uint32_t pro_tc_ltc_encode_frame(const ProTimecode *tc, ProLtcFrame80 *out_ltc) 
 
     /* Fixed 16-bit SMPTE 12M sync word (bits 64..79 = 0x3FFD) */
     for (uint32_t b = 0u; b < 16u; b++) {
-        ltc_set_bit(out_ltc, 64u + b, (PRO_TC_LTC_SYNC_WORD >> b) & 1u);
+        ltc_set_bit(out_ltc, 64u + b, (PRO_TC_LTC_SYNC_WORD >> (15u - b)) & 1u);
     }
 
     /* Polarity Correction bit (bit 27 for 24/30 fps, bit 59 for 25 fps):
@@ -438,39 +441,125 @@ uint32_t pro_tc_live_tick_from(const ProTcLiveSources *src,
     return 1u;
 }
 
-uint32_t gfx_pro_tc_live_tick(void) {
-    if (g_pro_tc_live_ctrl.enabled == 0u) return 0u;
+/* The UI publishes only a request. OSD owns live_ctrl/telem, TSK_WAVE owns
+ * stream phase and timecode. Never mutate one task's working state in another. */
+extern uint32_t gfx_pro_native_menus_get_val(uint32_t id) __attribute__((weak));
+static uint32_t tc_request;
+static uint32_t tc_display_word;
 
-    const volatile uint8_t * const *recmvr_slot =
-        (const volatile uint8_t * const *)(uintptr_t)PRO_TC_ADDR_RECMVR_PTR;
-    const uint8_t *recmvr_p = (const uint8_t *)(uintptr_t)(*recmvr_slot);
-    if (!ptr_in_sdram((uintptr_t)recmvr_p, 3u)) {
-        recmvr_p = (const uint8_t *)0;
-    }
-
-    ProTcLiveSources src;
-    src.rtc_dt6        = (const uint8_t *)(uintptr_t)PRO_TC_ADDR_RTC_RAW6;
-    src.hdmi_tc_rc     = (const uint32_t *)(uintptr_t)PRO_TC_ADDR_HDMI_TC_RC;
-    src.tc_mode_bytes3 = (const uint8_t *)(uintptr_t)PRO_TC_ADDR_TC_MODES;
-    src.recmvr_base    = recmvr_p;
-    src.rtc_ms         = 0u;
-
-    return pro_tc_live_tick_from(&src, &g_pro_tc_live_ctrl, &g_pro_tc_telem);
+uint32_t gfx_pro_tc_display_word(void) {
+    return __atomic_load_n(&tc_display_word, __ATOMIC_ACQUIRE);
 }
 
-uint32_t gfx_pro_tc_wave_ltc_apply(uint8_t *lpcm_s24le_stereo,
-                                   uint32_t n_stereo_frames) {
-    if (!lpcm_s24le_stereo || n_stereo_frames == 0u) return 0u;
-    if (g_pro_tc_live_ctrl.enabled == 0u || g_pro_tc_live_ctrl.ltc_out_en == 0u) {
+void gfx_pro_tc_set_menu_mode(uint32_t mode) {
+    if (mode > 2u) mode = 0u;
+    uint32_t old = __atomic_load_n(&tc_request, __ATOMIC_RELAXED);
+    if ((old & 3u) != mode)
+        __atomic_store_n(&tc_request, ((old + 4u) & ~3u) | mode, __ATOMIC_RELEASE);
+}
+
+static uint32_t tc_menu_mode(void) {
+    /* Re-read shared menu state after slot swaps, even before the first UI event. */
+    if (gfx_pro_native_menus_get_val) return gfx_pro_native_menus_get_val(PRO_MENU_TIMECODE);
+    return __atomic_load_n(&tc_request, __ATOMIC_ACQUIRE) & 3u;
+}
+
+uint32_t gfx_pro_tc_ltc_requested(void) {
+    return tc_menu_mode() == 2u;
+}
+
+static const uint8_t *tc_recorder(void) {
+    const uint8_t *p = *(const uint8_t *volatile *)(uintptr_t)PRO_TC_ADDR_RECMVR_PTR;
+    return ptr_in_sdram((uintptr_t)p, 3u) && (uintptr_t)p <= 0x3FF00000u - 0xFA7u ? p : 0;
+}
+
+/* 2.13 recorder: +F94 queued, +F98 current frame, +F9C last frame of the day,
+ * +FA0 a stock pointer, +FA4 nonzero while stock keeps no count, +FA5 nonzero
+ * for non-drop, +FA6 rate code. Codes 1..6 are 23.98, 24, 25, 29.97, 50 and
+ * 59.94 in the movie table 0x028DC99C (byte 3, timescale at +40). 0x0232D620
+ * counts 24, 24, 25, 30, 25 and 30 a second, 0x0232D72C drops frames only for
+ * codes 4 and 6, and 0x02332850 counts every second frame of codes 5 and 6.
+ * Before the first frame the counters and limit are zero. Load frame before
+ * queued so a concurrent advance can only widen the difference. */
+static uint32_t rec_frame(const uint8_t *rec, uint32_t *frame, ProTcFpsMode *mode) {
+    if (!rec) return 0u;
+    const volatile uint32_t *w = (const volatile uint32_t *)(const void *)(rec + 0xF94u);
+    uint32_t f = w[1], flags = w[4], code = flags >> 16 & 255u, last;
+    if ((flags & 255u) || code - 1u > 5u) return 0u;
+    *mode = code < 3u ? PRO_TC_FPS_24 : (code & 1u) ? PRO_TC_FPS_25 :
+            flags >> 8 & 255u ? PRO_TC_FPS_30 : PRO_TC_FPS_2997_DF;
+    last = *mode == PRO_TC_FPS_2997_DF ? 2589407u : 86400u * pro_tc_fps_nominal(*mode) - 1u;
+    if (w[2] != last || f > last || w[0] - f > 4u) return 0u;
+    *frame = f;
+    return code;
+}
+
+static uint32_t publish_timecode(uint32_t mode, const uint8_t *rec) {
+    uint32_t frame;
+    ProTcFpsMode rate;
+    g_pro_tc_live_ctrl.fps_override = 0xFFu;
+    g_pro_tc_live_ctrl.ltc_out_en = mode == 2u;
+    g_pro_tc_live_ctrl.enabled = (mode == 1u || mode == 2u) && rec_frame(rec, &frame, &rate);
+    if (!g_pro_tc_live_ctrl.enabled) {
+        __atomic_store_n(&tc_display_word, 0u, __ATOMIC_RELEASE);
         return 0u;
     }
 
-    ProTcFpsMode fm = (ProTcFpsMode)g_pro_tc_telem.tc.fps_mode;
-    uint32_t n_samp = samples_per_frame_48k(fm);
-    if (n_samp == 0u) return 0u;
+    ProTimecode now = {0};
+    uint32_t ok = pro_tc_from_frame_count(frame, rate, &now);
+    now.ltc_en = mode == 2u;
+    pro_tc_update_telem(&g_pro_tc_telem, &now);
+    g_pro_tc_live_ctrl.tick_count++;
+    const ProTimecode *tc = &g_pro_tc_telem.tc;
+    uint32_t word = 0x80000000u | ((uint32_t)tc->hh << 24) | ((uint32_t)tc->mm << 16)
+                  | ((uint32_t)tc->ss << 8) | tc->ff;
+    __atomic_store_n(&tc_display_word, ok ? word : 0u, __ATOMIC_RELEASE);
+    return ok;
+}
 
+uint32_t gfx_pro_tc_live_tick(void) {
+    return publish_timecode(tc_menu_mode(), tc_recorder());
+}
+
+/* 48 kHz samples in one timecode frame. 48000 / (30000/1001) = 1601.6, so five
+ * frames always span 8008 samples. */
+static uint32_t stream_length(uint32_t frame_num, uint32_t code) {
+    if (code < 3u) return code == 1u ? 2002u : 2000u;
+    if (code & 1u) return 1920u;
+    uint32_t phase = frame_num % 5u;
+    return (phase == 0u || phase == 2u) ? 1601u : 1602u;
+}
+
+static uint32_t wave_from_recorder(uint8_t *lpcm_s24le_stereo, uint32_t n_stereo_frames,
+                                   const uint8_t *rec, uint32_t generation) {
+    static ProTimecode audio_tc;
+    static uint32_t last_gen, last_request, last_rec, last_code, frame_num, frames_out;
+    static const uint8_t *source;
+    uint32_t anchor;
+    ProTcFpsMode rate;
+    uint32_t code = rec_frame(rec, &anchor, &rate);
+    if (!code) {
+        source = 0;
+        return 0u;
+    }
+    uint32_t request = __atomic_load_n(&tc_request, __ATOMIC_ACQUIRE);
+    /* Reseed on recorder restart, discontinuity, mode change or A/B rollback.
+     * Between these events audio sample count is the clock, independent of LCDC. */
+    if (source != rec || last_gen != generation || last_request != request || last_code != code ||
+        audio_tc.fps_mode != (uint8_t)rate || anchor < last_rec || anchor - last_rec > 4u) {
+        source = rec;
+        last_gen = generation;
+        last_request = request;
+        last_code = code;
+        frame_num = anchor;
+        pro_tc_from_frame_count(anchor, rate, &audio_tc);
+        g_pro_tc_ltc_mod.sub_idx = 0u;
+        g_pro_tc_ltc_mod.polarity = 1;
+    }
+    last_rec = anchor;
+    uint32_t n_samp = stream_length(frame_num, code);
     ProLtcFrame80 frame;
-    if (!pro_tc_ltc_encode_frame(&g_pro_tc_telem.tc, &frame)) return 0u;
+    if (!pro_tc_ltc_encode_frame(&audio_tc, &frame)) return 0u;
 
     int8_t  pol = (g_pro_tc_ltc_mod.polarity >= 0) ? 1 : -1;
     uint32_t sub = (uint32_t)g_pro_tc_ltc_mod.sub_idx;
@@ -478,8 +567,11 @@ uint32_t gfx_pro_tc_wave_ltc_apply(uint8_t *lpcm_s24le_stereo,
 
     const int32_t amp = (int32_t)PRO_TC_LTC_S24_LEVEL_M18DBFS;
     int32_t prev_val = (int32_t)pol * amp;
-    uint32_t prev_bit = (sub == 0u) ? 0xFFFFFFFFu : ((sub * 80u) / n_samp);
-    uint32_t mid_done = (sub == 0u) ? 0u : (((sub * 80u) % n_samp) * 2u >= n_samp ? 1u : 0u);
+    /* sub is the NEXT sample. Recover phase from the last emitted one so
+     * splitting a DMA block exactly at a bit or half-bit never loses an edge. */
+    uint32_t previous = (sub - 1u) * 80u;
+    uint32_t prev_bit = sub ? previous / n_samp : 0xFFFFFFFFu;
+    uint32_t mid_done = sub && (previous % n_samp) * 2u >= n_samp;
 
     /* Stream arbitrary DMA chunk sizes (e.g. 720-frame TSK_WAVE blocks) seamlessly */
     for (uint32_t i = 0u; i < n_stereo_frames; i++) {
@@ -510,10 +602,10 @@ uint32_t gfx_pro_tc_wave_ltc_apply(uint8_t *lpcm_s24le_stereo,
             sub = 0u;
             prev_bit = 0xFFFFFFFFu;
             mid_done = 0u;
-            g_pro_tc_telem.ltc_frames_out++;
-            pro_tc_advance_frame(&g_pro_tc_telem.tc);
-            pro_tc_update_telem(&g_pro_tc_telem, &g_pro_tc_telem.tc);
-            (void)pro_tc_ltc_encode_frame(&g_pro_tc_telem.tc, &frame);
+            __atomic_store_n(&g_pro_tc_telem.ltc_frames_out, ++frames_out, __ATOMIC_RELAXED);
+            pro_tc_advance_frame(&audio_tc);
+            n_samp = stream_length(++frame_num, code);
+            (void)pro_tc_ltc_encode_frame(&audio_tc, &frame);
         }
     }
 
@@ -521,4 +613,10 @@ uint32_t gfx_pro_tc_wave_ltc_apply(uint8_t *lpcm_s24le_stereo,
     g_pro_tc_ltc_mod.bit_idx  = (uint8_t)((sub * 80u) / n_samp);
     g_pro_tc_ltc_mod.sub_idx  = (uint16_t)sub;
     return n_stereo_frames;
+}
+
+uint32_t gfx_pro_tc_wave_ltc_apply(uint8_t *pcm, uint32_t count) {
+    if (!pcm || !count || count > 4096u || !gfx_pro_tc_ltc_requested()) return 0u;
+    const volatile ProAbHeader *ab = (const volatile ProAbHeader *)(uintptr_t)PRO_AB_HEADER_VA;
+    return wave_from_recorder(pcm, count, tc_recorder(), ab->generation);
 }

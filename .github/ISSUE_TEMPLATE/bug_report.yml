@@ -1,0 +1,74 @@
+name: Bug report
+description: Something froze, looked wrong or did nothing
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing. If the camera is stuck, take the battery out first.
+
+        Please leave out serial numbers, and check photos and screenshots for them. Please don't attach firmware, `ffboot.bin` or `ffinit.bin`. RAW files are large and private, so we will ask only if one is needed.
+  - type: input
+    id: build
+    attributes:
+      label: Build
+      description: The SHA-256 of ffboot.bin. On a Mac, shasum -a 256 ffboot.bin shows it.
+    validations: {required: true}
+  - type: input
+    id: command
+    attributes:
+      label: Build command
+      description: Without folder names, for example patch.py --profile full
+    validations: {required: true}
+  - type: dropdown
+    id: firmware
+    attributes:
+      label: Camera and firmware
+      options: [GFX100S with firmware 2.13, Something else (0.2 does not support it)]
+    validations: {required: true}
+  - type: input
+    id: lens
+    attributes:
+      label: Lens
+      placeholder: GF50mmF3.5
+    validations: {required: true}
+  - type: input
+    id: card
+    attributes:
+      label: Card
+      description: Brand, size and speed class for each slot
+    validations: {required: true}
+  - type: input
+    id: feature
+    attributes:
+      label: Feature and setting
+      placeholder: SHOOTING, PIXEL SHIFT WAIT, +300ms
+    validations: {required: true}
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: What you did from switching on, in order
+      placeholder: |
+        1.
+        2.
+        3.
+    validations: {required: true}
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened
+      description: What the screen showed, in its exact words if you can, and what you expected instead
+    validations: {required: true}
+  - type: dropdown
+    id: recovery
+    attributes:
+      label: Did taking the battery out clear it?
+      options: [The camera kept working, "Yes", "No", Switching off and on was enough, Not tried]
+    validations: {required: true}
+  - type: dropdown
+    id: stock
+    attributes:
+      label: Does it also happen without the card files?
+      options: ["No", "Yes", Not tried]
+    validations: {required: true}

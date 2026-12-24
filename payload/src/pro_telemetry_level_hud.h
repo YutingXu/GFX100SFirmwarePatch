@@ -3,7 +3,7 @@
  * & 3-Axis Electronic Level (Roll + Pitch + Relative Gyro ΔYaw°) OSD Module
  * (`pro_telemetry_level_hud.h`)
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Strictly freestanding ARMv7 Cortex-A7 (`-Os -mfpu=vfpv3-d16 -Wall -Wextra -Werror`):
  *   - ZERO VFP / NEON / D16..D31 / Q8..Q15 instructions (100% pure integer math -> ISR-safe)
@@ -27,9 +27,9 @@
  *       0x01C5F19C (u8)  : [0x01C5F0E0 + 0xBC] battery present/thermistor valid (copy of 0x01878F6C)
  *       0x01C5F1A8 (s16) : [0x01C5F0E0 + 0xC8] live battery temperature (°C, copy of 0x01878FD4)
  *       0x01C5F1B4 (u16) : [0x01C5F0E0 + 0xD4] SubCPU battery/DC terminal ADC (820 >= 752 -> AC)
- *   - Hardware Thermal Warning Flags (read by stock WARN_TEMPWORM 0x03C0042C):
- *       *(u32*)0x01A45F60 + 0x6A7 (u8) : PWB thermal warning flag (1 = active)
- *       *(u32*)0x01A45F60 + 0x6B1 (u8) : Battery thermal warning flag (1 = active)
+ *   - The 2.13 event dispatcher at 0x020AD238 updates the five status bytes
+ *     read at 0x03C03968. Order: CMOS, CPU, battery, external, PWB. The
+ *     separate +0x6A7 and +0x6B1 display fields are not temperature levels.
  *   - 3-Axis Accelerometer & Filtered Pitch/Roll (TSK_LEVELSENS 0x01216D00, getters 0x01216000):
  *       0x018798E8 (s32) : [0x018798D0 + 0x18] filtered Roll angle (0.1° decideg 0..3599, -1=invalid)
  *       0x0187991C (s32) : [0x018798D0 + 0x4C] filtered Pitch angle (0.1° decideg 0..3599, -1=invalid)
@@ -77,7 +77,10 @@ extern "C" {
 #define PRO_FW_CFG_AC_THRESHOLD_OFF     0x03EBu     /* CFGDATA[0x03EB] u16 = 752 (0x02F0) */
 #define PRO_FW_CFG_AC_THRESHOLD_DEFAULT 752u        /* Fallback AC/DC-coupler threshold */
 
-#define PRO_FW_THERM_WARN_PTR_ADDR      0x01A45F60u /* -> +0x6A7 PWB warn, +0x6B1 BAT warn */
+#define PRO_FW_TELEM_UI_PTR_ADDR        0x01C66078u
+#define PRO_FW_TELEM_UI_BASE            0x01CB6B70u
+#define PRO_FW_BAT_EVENT_ADDR           (PRO_FW_TELEM_UI_BASE + 0xF238u)
+#define PRO_FW_PWB_EVENT_ADDR           (PRO_FW_TELEM_UI_BASE + 0xF23Au)
 #define PRO_FW_LEVELSENS_BASE           0x018798D0u
 #define PRO_FW_LEVEL_ROLL_CDEG_ADDR     (PRO_FW_LEVELSENS_BASE + 0x18u) /* s32: 0.1 deg (0..3599) */
 #define PRO_FW_LEVEL_PITCH_CDEG_ADDR    (PRO_FW_LEVELSENS_BASE + 0x4Cu) /* s32: 0.1 deg (0..3599) */
@@ -156,8 +159,8 @@ typedef struct {
     uint8_t  usbc_pd_power;      /* 1 = external USB-C PD power active (0x01878F72) */
     uint8_t  usbc_charging;      /* 1 = USB-C charging battery (0x01878F6C) */
     uint8_t  dc_coupler;         /* 1 = vbat_adc >= 752 (CFGDATA[0x03EB]) */
-    uint8_t  pwb_hw_warn;        /* Stock *(0x01A45F60)+0x6A7 (0/1/2) */
-    uint8_t  bat_hw_warn;        /* Stock 0x01C5F13D / *(0x01A45F60)+0x6B1 (0/1/2) */
+    uint8_t  pwb_hw_warn;        /* Stock board event, when UI base is bound */
+    uint8_t  bat_hw_warn;        /* Higher of pack thermal status and battery event */
     int16_t  pwb_temp_c;         /* Mainboard PWB temperature in °C (-40..125) */
     int16_t  bat_temp_c;         /* Battery pack temperature in °C (-40..125) */
     uint8_t  pwb_temp_valid;     /* 1 = pwb_temp_c valid */

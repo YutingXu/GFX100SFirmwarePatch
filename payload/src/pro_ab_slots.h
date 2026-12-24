@@ -1,7 +1,7 @@
 /*
  * GFX100S 2.13 Zero-Human Autonomous A/B Live Mod Replacement ABI (`pro_ab_slots.h`)
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Real-silicon verified memory map (`real_silicon_truth.json`, TTBR0=0x00120000,
  * DACR=0x55555555 Client, LPAE=False, 0x00100000..0x01000000 = SECTION FULL_RW XN=0):
@@ -25,7 +25,11 @@
  *     - 0x008A0000..0x008DFFFF: stock language_data
  *     - 0x008E0000..0x00AFFFFF: stock language_fonts + font_resources
  *     - 0x00B00000..0x00C9FFFF: stock flash resource pack [0] (0x0174740C)
- *     - 0x00CA0000..0x00E1FFFF: runtime-occupied on live silicon (449 KB non-zero)
+ *     - 0x00CA0000..0x00D9FFFF: stock flash resource pack [1] (0x012A0CC8), the 449 KB
+ *       seen non-zero on live silicon. Movie code also uses parts of it.
+ *   Extra room for mod code and data, see pro_room.h and docs/ROOM.md:
+ *     - 0x00DA0000..0x00E1FFFF (512 KiB): room A and room B, 256 KiB each
+ *     - 0x00F00000..0x00F1FFFF (128 KiB): work buffers shared by both slots
  *     - 0x00E20000..0x00E7FFFF: stock sec[3] (SD Slot 1 module3 code + BSS)
  *     - 0x00F20000..0x00F7FFFF: stock sec[4] (SD Slot 2 module4 code + BSS)
  */
@@ -34,6 +38,7 @@
 #define GFX100S_PRO_AB_SLOTS_H
 
 #include <stdint.h>
+#include "pro_room.h"
 
 /* ============================================================================
  * 1. Locked Physical/Virtual Memory Map (1:1 Identity-Mapped, FULL_RW, XN=0)
@@ -240,6 +245,11 @@ static inline uint32_t gfx_pro_ab_is_in_arena(uint32_t addr) {
     if (addr >= PRO_AB_SLOT_B_BASE && addr < (PRO_AB_SLOT_B_BASE + PRO_AB_SLOT_B_PHYS_SIZE)) {
         return 1u;
     }
+#ifdef PRO_ROOM
+    if (addr >= PRO_ROOM_A_BASE && addr < PRO_ROOM_END) {
+        return 1u;
+    }
+#endif
     return 0u;
 }
 

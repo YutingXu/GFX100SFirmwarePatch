@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pure-Python standalone HYB2 Hybrid Internal-NOR SD card packer for GFX100S 2.13.
 
-SPDX-License-Identifier: GPL-3.0-only
+SPDX-License-Identifier: GPL-2.0-only
 
 Strictly Python 3.10+ stdlib (zero Rust/Cargo dependency, zero hardcoded paths,
 zero Fujifilm proprietary firmware bytes). Produces ``ffinit.bin`` (with CMD18+SDMA
@@ -9,9 +9,14 @@ fast read + ROM fallback + instant early rear green LED) and ``ffboot.bin``
 (compact ``HYB2`` Hybrid Internal-NOR fast-boot overlay with 3-tier identity and
 patch-word safety gate + solid red LED halt on mismatch).
 
-The XP4 SD-card fast-read binary asset under ``packer/assets/`` follows the
-MIT-licensed fast-loader plan of ``xt3-cfw`` and the GPL-3.0 ``fujimod-recovery``
-XP4 loader layout.
+Adapted from fujimod (github.com/justjake/fujimod, GPL-2.0-only), crates/recovery:
+``build_xp4_ffinit``, ``_install_fast_read``, ``_find_branch_site``,
+``_attach_early_green_led``, ``verified_green_led_writes``, ``_decode_branch``,
+``_mov_half`` and ``_replace_mov_imm16``. Ported from Rust to Python and limited to
+the GFX100S by Yuting Xu, December 2026. The fast card read follows the plan of
+xt3-cfw (MIT). NOTICE.md has the full credits.
+
+The six loader files are fujimod's. They are not included here. See loader_files.py.
 """
 
 from __future__ import annotations
@@ -21,8 +26,13 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+import subprocess
+import tempfile
 import zlib
 
+from packer import space
+
+from . import loader_files
 from .dat_unpack import (
     ID_CHECK_1_ADDR,
     ID_CHECK_1_SHA256,
@@ -34,8 +44,6 @@ from .dat_unpack import (
     OFFICIAL_DAT_SHA256,
     sha256_hex,
 )
-
-ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 
 # GFX100S 2.13 XP4 Setup & Boot ROM File API
 SETUP_DAT_OFFSET = OFFICIAL_DAT_OFFSET  # 0x274
@@ -77,6 +85,13 @@ HYBRID_HDR_SIZE = 0x60
 SLOT_A_BASE = 0x00E8_0000
 SLOT_B_BASE = 0x00F8_0000
 SLOT_MAX_BYTES = 0x0008_0000  # 512 KiB
+ROOM_BASES = (0x00DA_0000, 0x00DE_0000)
+ROOM_MAX_BYTES = 0x0004_0000
+ROOM_SHARED = (0x00F0_0000, 0x0002_0000)
+# The card file is loaded at address 0. FFINIT keeps its read buffer after it,
+# and the verify stage clears everything up to here.
+BOOT_LOAD_LIMIT = 0x001E_0000
+BOOT_FILE_MAX = (BOOT_LOAD_LIMIT - FAST_READ_SCRATCH_OFFSET - FAST_READ_SCRATCH_BYTES) & ~0xFFFF
 
 # Audited ARMv7-A (Cortex-A7, soft-float, 0 NEON, 0 VFP, 0 UND) Hybrid Internal-NOR
 # Fast Boot stub linked at 0x00020000 (1,792 bytes).
@@ -163,6 +178,25 @@ class ModOverlay:
 
 def xp4_crc32(data: bytes | bytearray | memoryview) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def _crc_table() -> list[int]:
+    table = []
+    for val in range(256):
+        for _ in range(8):
+            val = (val >> 1) ^ (0xEDB8_8320 if val & 1 else 0)
+        table.append(val)
+    return table
+
+
+def _slicing_tables() -> bytes:
+    """Advance each table entry by another zero byte for the next slice."""
+    first = row = _crc_table()
+    tables = bytearray()
+    for _ in range(4):
+        tables += struct.pack("<256I", *row)
+        row = [(v >> 8) ^ first[v & 255] for v in row]
+    return bytes(tables)
 
 
 def _u32(buf: bytes | bytearray, off: int) -> int:
@@ -255,8 +289,8 @@ def load_mod_overlay(manifest_path: Path | str) -> ModOverlay:
 
 
 def _load_asset_pair(stem: str) -> tuple[bytes, dict]:
-    bin_bytes = (ASSETS_DIR / f"{stem}.generated.bin").read_bytes()
-    meta = json.loads((ASSETS_DIR / f"{stem}.generated.json").read_text(encoding="utf-8"))
+    bin_bytes = loader_files.read(f"{stem}.generated.bin")
+    meta = json.loads(loader_files.read(f"{stem}.generated.json"))
     return bin_bytes, meta
 
 
@@ -307,10 +341,119 @@ def verified_green_led_writes(stock_ram: bytes | bytearray) -> list[tuple[int, i
     return writes
 
 
+def _install_boot_helpers(
+    loader: bytearray, quick_boot: bool, boot_trace: bool, toolchain_dir: Path | None,
+    room: bool = False, loader_icache: bool = False,
+    start_marks: bool = False,
+) -> None:
+    """Extend the existing stub without changing its NOR workers or handoff."""
+    from .build_payload import audit_elf_vfpv4_d16, discover_toolchain, read_elf_syms
+
+    tc = discover_toolchain(toolchain_dir)
+    source = Path(__file__).with_name("hyb2_helpers.S")
+    with tempfile.TemporaryDirectory() as tmp:
+        obj = Path(tmp) / "helpers.o"
+        raw = Path(tmp) / "helpers.bin"
+        subprocess.run([
+            tc.clang, "--target=armv7-none-eabi", "-mcpu=cortex-a7", "-mfloat-abi=soft",
+            "-marm", *(["-DQUICK_BOOT"] if quick_boot else []),
+            *(["-DBOOT_TRACE"] if boot_trace else []),
+            *(["-DROOM"] if room else []), *(["-DLOADER_ICACHE"] if loader_icache else []),
+            *(["-DSTART_MARKS"] if start_marks else []), "-c", source, "-o", obj,
+        ], check=True)
+        audit_elf_vfpv4_d16(tc, obj)
+        if "R_ARM_" in subprocess.check_output([tc.objdump, "-r", obj], text=True):
+            raise ValueError("HYB2 boot helpers must be position independent")
+        symbols = read_elf_syms(obj)
+        subprocess.run([tc.objcopy, "--only-section=.text", "-O", "binary", obj, raw], check=True)
+        code = raw.read_bytes()
+    start = HYBRID_STUB_BASE + len(HYBRID_STUB_WORDS) * 4
+    meta = 0x0002_1000
+    if start + len(code) > meta:
+        raise ValueError("HYB2 boot helpers overlap metadata")
+    loader[start:start + len(code)] = code
+
+    def redirect(offset: int, old: int, name: str, *, link: bool = True) -> None:
+        site = HYBRID_STUB_BASE + offset
+        target = symbols[name]
+        if _u32(loader, site) != old or not 0 <= target < len(code):
+            raise ValueError(f"Unexpected HYB2 stub layout for {name}")
+        _put_u32(loader, site, _arm_branch(site, start + target, link))
+
+    if quick_boot:
+        # This area is unused until the verified payload metadata is staged.
+        tables = _slicing_tables()
+        loader[meta:meta + len(tables)] = tables
+        redirect(0x678, 0xE92D4030, "quick_crc", link=False)
+        redirect(0x624, 0xE3520000, "quick_copy", link=False)
+        redirect(0x4C8, 0xE3520000, "quick_zero")
+        # Resume at the next zero descriptor after clearing the entire span.
+        if _u32(loader, HYBRID_STUB_BASE + 0x4CC) != 0x0A000002:
+            raise ValueError("Unexpected HYB2 zero loop")
+        _put_u32(loader, HYBRID_STUB_BASE + 0x4CC, _arm_branch(0x4CC, 0x4DC, False))
+    if boot_trace:
+        redirect(0x004, 0xE3004000, "trace_start")
+        redirect(0x0B8, 0xF57FF04F, "trace_staged")
+        redirect(0x418, 0xE3014000, "trace_loaded")
+        redirect(0x598, 0xE30056FC, "trace_release", link=False)
+    if start_marks:
+        if boot_trace:
+            raise ValueError("Start marks and the boot trace use the same places. Choose one")
+        redirect(0x004, 0xE3004000, "mark_start")
+        redirect(0x044, 0xE30056FC, "mark_checked")
+        redirect(0x0B8, 0xF57FF04F, "mark_slots")
+        redirect(0x0C4, 0xE301C5DC, "mark_staged", link=False)
+        redirect(0x418, 0xE3014000, "mark_loaded")
+        redirect(0x4AC, 0xE594B04C, "mark_compared")
+        redirect(0x598, 0xE30056FC, "mark_release", link=False)
+    if loader_icache:
+        redirect(0x00C, 0xE5945000, "icache_stage")
+        redirect(0x0C0, 0xE1A0E00B, "icache_staged", link=False)
+        redirect(0x41C, 0xE3404002, "icache_verify")
+        redirect(0x584, 0xE3A00000, "icache_done")
+    if room:
+        redirect(0x0BC, 0xE3A00000, "room_stage")
+        redirect(0x4A8, 0xE5947048, "room_check")
+        redirect(0x580, 0xEB000037, "room_clean")
+
+
+def _word_sums(data: bytes) -> tuple[int, int]:
+    """Position-dependent word sums, the same as room_check computes after the NOR load."""
+    a = b = 0xFFFF_FFFF
+    for (w,) in struct.iter_unpack("<I", data):
+        a = (a + w) & 0xFFFF_FFFF
+        b = (b + a) & 0xFFFF_FFFF
+    return a, b
+
+
+def _slot_b_runs(slot_a: bytes, slot_b: bytes, base: int = SLOT_B_BASE) -> list[tuple[int, bytes]]:
+    """Encode B's differing words as ordinary HYB2 region copies over A."""
+    runs: list[tuple[int, bytes]] = []
+    start = end = 0
+    for i in range(0, len(slot_b), 4):
+        if slot_a[i:i + 4] == slot_b[i:i + 4]:
+            continue
+        # A new region costs 12 bytes. Include shorter gaps in the same run.
+        if not end or i - end > 12:
+            if end:
+                runs.append((base + start, slot_b[start:end]))
+            start = i
+        end = i + 4
+    if end:
+        runs.append((base + start, slot_b[start:end]))
+    return runs
+
+
 def build_hybrid_nor_boot_image(
     inverted_dat: bytes,
     stock_ram: bytes | bytearray,
     overlay: ModOverlay,
+    *,
+    quick_boot: bool = False,
+    boot_trace: bool = False,
+    loader_icache: bool = False,
+    start_marks: bool = False,
+    toolchain_dir: Path | None = None,
 ) -> bytes:
     """Build compact HYB2 Hybrid Internal-NOR fast-boot ``ffboot.bin``."""
     loader = bytearray(inverted_dat[0x0002_0274:0x0006_0274])
@@ -336,7 +479,23 @@ def build_hybrid_nor_boot_image(
     if any(b not in (0x00, 0xFF) for b in loader[HYBRID_STUB_BASE:0x0004_0000]):
         raise ValueError("Unexpected non-padding bytes in loader 0x00020000..0x0003FFFF")
     loader[HYBRID_STUB_BASE : HYBRID_STUB_BASE + len(stub_bytes)] = stub_bytes
+    room = any(r.address == ROOM_BASES[0] for r in overlay.regions)
+    if quick_boot or boot_trace or room or loader_icache or start_marks:
+        _install_boot_helpers(loader, quick_boot, boot_trace, toolchain_dir, room, loader_icache,
+                              start_marks)
 
+    payload = _build_payload(stock_ram, overlay, quick_boot=quick_boot)
+    boot = bytes(loader + payload)
+    if len(boot) > BOOT_FILE_MAX:
+        raise ValueError(space.full("boot file", len(boot) - BOOT_FILE_MAX))
+    verify_hybrid_ffboot(boot)
+    return boot
+
+
+def _build_payload(
+    stock_ram: bytes | bytearray, overlay: ModOverlay, *, quick_boot: bool,
+) -> bytearray:
+    """Encode the HYB2 metadata, slot sources and inner CRC."""
     for edit in overlay.edits:
         actual = _u32(stock_ram, edit.address)
         if actual != edit.old:
@@ -347,6 +506,7 @@ def build_hybrid_nor_boot_image(
 
     slot_a = b""
     slot_b = b""
+    rooms = [b"", b""]
     nonslot: list[tuple[int, bytes]] = []
     for reg in overlay.regions:
         aligned = _align4(reg.data)
@@ -354,16 +514,25 @@ def build_hybrid_nor_boot_image(
             slot_a = aligned
         elif reg.address == SLOT_B_BASE:
             slot_b = aligned
+        elif reg.address in ROOM_BASES:
+            rooms[ROOM_BASES.index(reg.address)] = aligned
         else:
             nonslot.append((reg.address, aligned))
     if len(slot_a) > SLOT_MAX_BYTES or len(slot_b) > SLOT_MAX_BYTES:
         raise ValueError("Slot A or Slot B exceeds 512 KiB arena")
+    if max(map(len, rooms)) > ROOM_MAX_BYTES or bool(rooms[0]) != bool(rooms[1]):
+        raise ValueError("Room A or B is missing or exceeds 256 KiB")
 
     zeros: list[tuple[int, int]] = [(0x0086_0000, 0x0004_0000)]
     if len(slot_a) < SLOT_MAX_BYTES:
         zeros.append((SLOT_A_BASE + len(slot_a), SLOT_MAX_BYTES - len(slot_a)))
     if len(slot_b) < SLOT_MAX_BYTES:
         zeros.append((SLOT_B_BASE + len(slot_b), SLOT_MAX_BYTES - len(slot_b)))
+    if rooms[0]:
+        for base, data in zip(ROOM_BASES, rooms):
+            if len(data) < ROOM_MAX_BYTES:
+                zeros.append((base + len(data), ROOM_MAX_BYTES - len(data)))
+        zeros.append(ROOM_SHARED)
     zeros.append((0x0008_5520, 0x001E_0000 - 0x0008_5520))
     zeros.append((0x008E_0000 + 0x000A_3EC0, 0x000C_0000 - 0x000A_3EC0))
 
@@ -383,7 +552,29 @@ def build_hybrid_nor_boot_image(
     zeros_off = len(meta)
     for z_addr, z_sz in zeros:
         meta += struct.pack("<2I", z_addr, z_sz)
+    checks_off = len(meta) if rooms[0] else 0
+    if rooms[0]:
+        for base, data in zip(ROOM_BASES, rooms):
+            meta += struct.pack("<4I", base, len(data), *_word_sums(data))
     regions_off = len(meta)
+    # Both slots can be staged from A. The existing region loop then restores
+    # the linked B words after all identity and old-word checks have passed.
+    shared_slots = False
+    if quick_boot and slot_a and len(slot_a) == len(slot_b):
+        runs = _slot_b_runs(slot_a, slot_b)
+        cost = sum(12 + len(data) for _, data in runs)
+        used = len(meta) + sum(12 + len(data) for _, data in nonslot)
+        if cost < len(slot_b) and used + cost <= HYBRID_META_MAX_BYTES:
+            nonslot.extend(runs)
+            shared_slots = True
+            runs = []
+        elif rooms[0] and cost < len(slot_b):
+            # No space left in the metadata. The room copy list has no such limit.
+            shared_slots = True
+        else:
+            runs = []
+    else:
+        runs = []
     meta += b"\x00" * (len(nonslot) * 12)
     reg_entries: list[tuple[int, int, int]] = []
     for r_addr, r_data in nonslot:
@@ -403,8 +594,27 @@ def build_hybrid_nor_boot_image(
     payload = meta
     slot_a_off = len(payload)
     payload += slot_a
-    slot_b_off = len(payload)
-    payload += slot_b
+    slot_b_off = slot_a_off if shared_slots else len(payload)
+    if not shared_slots:
+        payload += slot_b
+    # Room copies run right after the slot copies, from anywhere in the payload.
+    copies: list[tuple[int, int, int]] = []
+    copies_off = 0
+    if rooms[0]:
+        room_off = len(payload)
+        payload += rooms[0]
+        copies.append((room_off, ROOM_BASES[0], len(rooms[0])))
+        if len(rooms[0]) == len(rooms[1]):
+            copies.append((room_off, ROOM_BASES[1], len(rooms[1])))
+            runs += _slot_b_runs(rooms[0], rooms[1], ROOM_BASES[1])
+        else:
+            runs.append((ROOM_BASES[1], rooms[1]))
+        for dst, data in runs:
+            copies.append((len(payload), dst, len(data)))
+            payload += data
+        copies_off = len(payload)
+        for entry in copies:
+            payload += struct.pack("<3I", *entry)
     payload_total = len(payload)
 
     hdr_words = (
@@ -428,14 +638,15 @@ def build_hybrid_nor_boot_image(
         regions_off,
         len(zeros),
         zeros_off,
+        copies_off,
+        len(copies),
+        checks_off,
+        2 if rooms[0] else 0,
     )
-    struct.pack_into("<20I", payload, 0, *hdr_words)
+    struct.pack_into("<24I", payload, 0, *hdr_words)
     _put_u32(payload, 0x08, xp4_crc32(memoryview(payload)[0x0C:]))
 
-    loader += payload
-    boot = bytes(loader)
-    verify_hybrid_ffboot(boot)
-    return boot
+    return payload
 
 
 def verify_hybrid_ffboot(boot: bytes) -> None:
@@ -688,11 +899,7 @@ def build_xp4_ffinit(
 
     target = memoryview(output)[0x4000:]
     crc_tbl_off = syms["ffinit_crc_table"]
-    for idx in range(256):
-        val = idx
-        for _ in range(8):
-            val = (val >> 1) ^ (0xEDB8_8320 if (val & 1) else 0)
-        struct.pack_into("<I", target, crc_tbl_off + idx * 4, val)
+    struct.pack_into("<256I", target, crc_tbl_off, *_crc_table())
 
     workspace = (len(payload) + 0xFFFF) & ~0xFFFF
     if fast_read:
@@ -813,9 +1020,18 @@ def pack_hybrid_nor_sd_card(
     out_dir: Path | str,
     *,
     fast_read: bool = True,
+    quick_boot: bool = False,
+    boot_trace: bool = False,
+    loader_icache: bool = False,
+    start_marks: bool = False,
+    toolchain_dir: Path | None = None,
 ) -> dict[str, object]:
     """Pack and verify a complete Hybrid Internal-NOR SD card folder (``ffinit.bin`` + ``ffboot.bin``)."""
-    ffboot = build_hybrid_nor_boot_image(inverted_dat, stock_ram, overlay)
+    ffboot = build_hybrid_nor_boot_image(
+        inverted_dat, stock_ram, overlay, quick_boot=quick_boot, boot_trace=boot_trace,
+        loader_icache=loader_icache, start_marks=start_marks,
+        toolchain_dir=toolchain_dir,
+    )
     led_writes = verified_green_led_writes(stock_ram)
     ffinit = build_xp4_ffinit(inverted_dat, ffboot, led_writes, fast_read=fast_read)
 

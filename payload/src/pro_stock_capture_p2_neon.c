@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "pro_stock_capture_p2_neon.h"
 
 /*
@@ -1672,8 +1673,7 @@ PRO_P2_NO_NEON uint8_t gfx_pro_jpeg_ultra_apply_mode_cow(
         uint32_t q_init = 0u;
         if (jpeg_hdr_mode == PRO_JPEG_HDR_MODE_ULTRA_Q98) {
             q_init = PRO_JPEG_ULTRA_Q98_INIT;
-        } else if (jpeg_hdr_mode == PRO_JPEG_HDR_MODE_MAX_Q99 ||
-                   jpeg_hdr_mode == PRO_JPEG_HDR_MODE_Q99_HDR_HIF) {
+        } else if (jpeg_hdr_mode == PRO_JPEG_HDR_MODE_MAX_Q99) {
             q_init = PRO_JPEG_ULTRA_Q_INIT;
         }
         if (q_init != 0u) {

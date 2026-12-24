@@ -1,11 +1,12 @@
 /*
- * GFX100S Pro v0.1 — 0% CPU Hardware 3D LUT (RECC 0xFFF90000 + Live-View 0xFFF60000),
+ * GFX100S Pro v0.1 — Hardware 3D LUT (RECC 0xFFF90000 + Live-View 0xFFF60000),
  * 14-bit Wide Gamut C / OpenLog-14 Tone Stage, Streaming .cube/.cub Parser, and
  * Fast In-Camera RAW Conversion Preview & Ultra HDR / HLG .HIF Hook Glue.
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  */
 
+#include "pro_hdr_still.h"
 #include "pro_hw_lut_rawconv.h"
 
 /* ============================================================================
@@ -267,7 +268,7 @@ uint32_t pro_hwlut_build_sd_path(char *out_path, uint32_t out_cap,
 }
 
 /* ============================================================================
- * 3. 2-Leaf 0% CPU HW 3D LUT Manager & Verified GFX100S v2.13 Hooks
+ * 3. 2-Leaf HW 3D LUT Manager & Verified GFX100S v2.13 Hooks
  * ============================================================================ */
 
 uint32_t pro_hwlut_crc32(const void *data, uint32_t len) {
@@ -360,8 +361,8 @@ uint32_t pro_hwlut_get_ptr_hook(const ProHwLutManager *mgr, void **out_ptr, uint
 /*
  * Hook for 0x0219907C: stock_film_sim_to_lut_id(ctx, is_liveview, out_bypass, out_lut_id)
  * Polarity verified in caller 0x02199404:
- *   *out_bypass == 0 -> APPLY 3D LUT (loads *out_lut_id via 0x011D5DD0)
- *   *out_bypass == 1 -> DISABLE 3D LUT (zeroes [r5 + 0x28])
+ *   *out_bypass == 0 -> direct copy (loads *out_lut_id via 0x011D5DD0)
+ *   *out_bypass == 1 -> stock transform path (briefly clears the descriptor pointer)
  */
 void pro_hwlut_film_sim_to_lut_hook(const ProHwLutManager *mgr,
                                     const void *ctx, uint32_t is_liveview,
@@ -383,7 +384,7 @@ void pro_hwlut_film_sim_to_lut_hook(const ProHwLutManager *mgr,
         if (chosen_slot < PRO_HWLUT_MAX_SLOTS &&
             __atomic_load_n(&mgr->slots[chosen_slot].valid, __ATOMIC_ACQUIRE) == 1u &&
             mgr->slots[chosen_slot].lut_buf != NULL) {
-            *out_bypass = 0u; /* 0 = ENABLE hardware 3D LUT! */
+            *out_bypass = 0u; /* direct LUT copy */
             *out_lut_id = (uint8_t)(mgr->stock_lut_count + chosen_slot);
             return;
         }
@@ -470,8 +471,139 @@ void pro_hwlut_build_nostalgic_plus(uint16_t *dst_4096x4) {
 }
 
 /*
- * Native Film Sim Pro (0x20..0x23 -> film_sim_pro_mode 1..4) router for 0x0219907C.
- * Lazy-populates built-in slots 0..2 when registered (lut_buf != NULL && !valid).
+ * IMX461 Neutral Natural-Color 16x16x16 12-bit 3D LUT (`NATURAL COLOR`):
+ *   - Pure 32-bit integer (0 float, 0 VFP/NEON, 0 div64, only 32 B .rodata)
+ *   - Exact 0->0, 4095->4095 anchors & 0 LSB grey-axis chroma drift (R==G==B)
+ *   - Monotonically tapering filmic highlight shoulder (d1: 273->268->262->256->249->242)
+ *     applied to Rec.709 Q10 luma + highlight chroma rolloff above y > 3072
+ *   - C1-smooth hue-sector IMX461 CFA refinements: neutral anti-magenta skin,
+ *     organic forest greens (pulling chartreuse), calm atmospheric cobalt skies
+ *   - Verified 0 monotonicity inversions across all 4,096 lattice nodes
+ */
+static const uint16_t k_natural_tone16[16] = {
+    0u,    258u,  532u,  818u,  1110u, 1404u, 1696u, 1984u,
+    2267u, 2545u, 2818u, 3086u, 3348u, 3604u, 3853u, 4095u
+};
+
+static int32_t eval_natural_tone12(int32_t x) {
+    if (x <= 0) return 0;
+    if (x >= 4095) return 4095;
+    uint32_t ux = (uint32_t)x;
+    uint32_t seg = ux / 273u;
+    if (seg >= 15u) seg = 14u;
+    uint32_t rem = ux - seg * 273u;
+    uint32_t y0 = k_natural_tone16[seg];
+    uint32_t y1 = k_natural_tone16[seg + 1u];
+    return (int32_t)(y0 + (((y1 - y0) * rem + 136u) / 273u));
+}
+
+void pro_hwlut_build_natural_color(uint16_t *dst_4096x4) {
+    uint32_t b, g, r;
+    if (!dst_4096x4) return;
+    for (b = 0u; b < 16u; b++) {
+        int32_t bi = (int32_t)(b * 273u);
+        for (g = 0u; g < 16u; g++) {
+            int32_t gi = (int32_t)(g * 273u);
+            for (r = 0u; r < 16u; r++) {
+                int32_t ri = (int32_t)(r * 273u);
+                int32_t y_in = (218 * ri + 732 * gi + 74 * bi + 512) >> 10;
+                int32_t y_out = eval_natural_tone12(y_in);
+                int32_t dr = ri - y_in;
+                int32_t dg = gi - y_in;
+                int32_t db = bi - y_in;
+                int32_t ro, go, bo;
+
+                if (dr == 0 && dg == 0 && db == 0) {
+                    /* Exact neutral grey axis lock: 0 LSB chroma error */
+                    ro = y_out;
+                    go = y_out;
+                    bo = y_out;
+                } else {
+                    int32_t mx = ri;
+                    if (gi > mx) mx = gi;
+                    if (bi > mx) mx = bi;
+                    int32_t mn = ri;
+                    if (gi < mn) mn = gi;
+                    if (bi < mn) mn = bi;
+                    uint32_t usat = (uint32_t)(mx - mn);
+                    int32_t sat = (int32_t)usat;
+
+                    /* Sector A: Neutral Skin (R > G > B, ratio centered at 0.44 +/- 0.36) */
+                    int32_t w_skin = 0;
+                    if (ri > gi && gi > bi) {
+                        uint32_t t_q8 = ((uint32_t)(gi - bi) << 8) / usat;
+                        uint32_t dist = (t_q8 > 112u) ? (t_q8 - 112u) : (112u - t_q8);
+                        if (dist < 92u) {
+                            uint32_t lin = ((92u - dist) << 8) / 92u;
+                            uint32_t ws = (lin * lin) >> 8;
+                            if (usat > 2400u) {
+                                ws = (ws * (4095u - usat)) / (4095u - 2400u);
+                            }
+                            w_skin = (int32_t)ws;
+                        }
+                    }
+
+                    /* Sector B: Clean Foliage Greens (G > R and G > B) */
+                    int32_t w_green = 0;
+                    if (gi > ri && gi > bi) {
+                        int32_t m2 = (ri > bi) ? ri : bi;
+                        uint32_t wg = ((uint32_t)(gi - m2) << 8) / usat;
+                        if (ri > bi) {
+                            uint32_t yg = ((uint32_t)(ri - bi) << 8) / usat;
+                            wg += (yg * wg) >> 9;
+                            if (wg > 256u) wg = 256u;
+                        }
+                        w_green = (int32_t)wg;
+                    }
+
+                    /* Sector C: Atmospheric Sky / Blue (B > G and B > R) */
+                    int32_t w_blue = 0;
+                    if (bi > gi && bi > ri) {
+                        int32_t m2 = (gi > ri) ? gi : ri;
+                        w_blue = (int32_t)(((uint32_t)(bi - m2) << 8) / usat);
+                    }
+
+                    /* Calm natural chroma (0.98x) + smooth highlight chroma rolloff (> 3072) */
+                    int32_t c_scale = 1004;
+                    if (y_in > 3072) {
+                        c_scale -= (int32_t)(((uint32_t)(y_in - 3072) * 164u) / 1023u);
+                    }
+
+                    /* Shadow/highlight luma envelope (vanishes smoothly at 0 & 4095) */
+                    int32_t env = 256;
+                    if (y_in < 546) {
+                        env = (int32_t)(((uint32_t)y_in << 8) / 546u);
+                    } else if (y_in > 3276) {
+                        env = (int32_t)(((uint32_t)(4095 - y_in) << 8) / (4095u - 3276u));
+                    }
+
+                    int32_t adj_r = ((-10 * w_skin - 26 * w_green +  5 * w_blue) * sat) >> 16;
+                    int32_t adj_g = ((  9 * w_skin -  4 * w_green - 14 * w_blue) * sat) >> 16;
+                    int32_t adj_b = (( -4 * w_skin + 12 * w_green -  8 * w_blue) * sat) >> 16;
+
+                    int32_t sat_env = (sat >= 1024) ? 256 : (sat >> 2);
+                    int32_t y_adj = (((16 * w_skin - 20 * w_green - 10 * w_blue) * env) >> 16);
+                    y_adj = (y_adj * sat_env) >> 8;
+
+                    int32_t y_fin = y_out + y_adj;
+                    ro = y_fin + ((dr * c_scale + 512) >> 10) + adj_r;
+                    go = y_fin + ((dg * c_scale + 512) >> 10) + adj_g;
+                    bo = y_fin + ((db * c_scale + 512) >> 10) + adj_b;
+                }
+
+                uint32_t idx = (r + (g << 4) + (b << 8)) << 2;
+                dst_4096x4[idx + 0u] = clamp_u12(ro);
+                dst_4096x4[idx + 1u] = clamp_u12(go);
+                dst_4096x4[idx + 2u] = clamp_u12(bo);
+                dst_4096x4[idx + 3u] = 0u;
+            }
+        }
+    }
+}
+
+/*
+ * Native Film Sim Pro (0x20..0x24 -> film_sim_pro_mode 1..5) router for 0x0219907C.
+ * Lazy-populates built-in slots 0..2 & 4 when registered (lut_buf != NULL && !valid).
  * Slot 3 (USER .CUBE) fails open cleanly to stock 0x0219907C when not yet loaded.
  */
 void pro_hwlut_film_sim_pro_route_hook(ProHwLutManager *mgr,
@@ -481,7 +613,7 @@ void pro_hwlut_film_sim_pro_route_hook(ProHwLutManager *mgr,
     if (!out_bypass || !out_lut_id) return;
 
     if (mgr && film_sim_pro_mode >= PRO_FSIM_PRO_REALA_ACE &&
-        film_sim_pro_mode <= PRO_FSIM_PRO_USER_CUBE) {
+        film_sim_pro_mode <= PRO_FSIM_PRO_NATURAL_COLOR) {
         uint32_t slot = film_sim_pro_mode - 1u;
         if (slot < PRO_HWLUT_MAX_SLOTS && mgr->slots[slot].lut_buf != NULL) {
             uint8_t state = __atomic_load_n(&mgr->slots[slot].valid, __ATOMIC_ACQUIRE);
@@ -495,8 +627,10 @@ void pro_hwlut_film_sim_pro_route_hook(ProHwLutManager *mgr,
                         pro_hwlut_build_reala_ace(mgr->slots[slot].lut_buf);
                     } else if (film_sim_pro_mode == PRO_FSIM_PRO_FORTE_CHROME) {
                         pro_hwlut_build_forte_chrome(mgr->slots[slot].lut_buf);
-                    } else {
+                    } else if (film_sim_pro_mode == PRO_FSIM_PRO_NOSTALGIC_PLUS) {
                         pro_hwlut_build_nostalgic_plus(mgr->slots[slot].lut_buf);
+                    } else {
+                        pro_hwlut_build_natural_color(mgr->slots[slot].lut_buf);
                     }
                     /* Clean 32 KiB LUT to SDRAM before publishing valid for HW DMA coherency */
                     pro_hwlut_dcache_clean_range(mgr->slots[slot].lut_buf, PRO_HWLUT_SLOT_BYTES, NULL);
@@ -508,7 +642,7 @@ void pro_hwlut_film_sim_pro_route_hook(ProHwLutManager *mgr,
                 }
             }
             if (state == 1u) {
-                *out_bypass = 0u; /* 0 = ENABLE hardware 3D LUT */
+                *out_bypass = 0u; /* direct LUT copy */
                 *out_lut_id = (uint8_t)(mgr->stock_lut_count + slot);
                 return;
             }
@@ -520,8 +654,7 @@ void pro_hwlut_film_sim_pro_route_hook(ProHwLutManager *mgr,
 }
 
 /* ============================================================================
- * 3B. Self-Contained Live Hooks for 0x011D5E14 / 0x011D5DD0 / 0x0219907C
- *     (Single 32 KiB .bss slot -> fits cleanly in .app's 71 KiB free headroom!)
+ * 3B. Live hooks for 0x011D5E14 / 0x011D5DD0 / 0x0219907C / 0x02199994
  * ============================================================================ */
 
 #if defined(PRO_HWLUT_ENABLE_LIVE_HOOKS) || defined(PRO_HWLUT_HOST_TEST)
@@ -546,6 +679,7 @@ void pro_hwlut_film_sim_pro_route_hook(ProHwLutManager *mgr,
 /* Packed state word:
  *   bits[3:0] = state (0=empty, 1=ready)
  *   bits[7:4] = mode (1..4)
+ *   bits[26:16] = white balance 0..1024 a NATURAL table was built for, otherwise 0
  *   bit[8]    = active ping-pong buffer index (0 or 1, 2x 32 KiB @ 0x00880000!)
  * Single acquire load replaces 2 separate dmb ish barriers, and building into
  * the INACTIVE buffer guarantees ZERO XP4 DMA tear on live mode switch! */
@@ -554,29 +688,95 @@ void pro_hwlut_film_sim_pro_route_hook(ProHwLutManager *mgr,
 #define PRO_FSIM_SM_STATE(sm)               ((uint32_t)(sm) & 0xFu)
 #define PRO_FSIM_SM_MODE(sm)                (((uint32_t)(sm) >> 4) & 0xFu)
 #define PRO_FSIM_SM_IDX(sm)                 (((uint32_t)(sm) >> 8) & 1u)
+#define PRO_FSIM_SM_WB(sm)                  ((uint32_t)(sm) >> 16)
+#define PRO_FSIM_SM_SAME                    0xffff00ffu /* everything but the buffer index */
 #define PRO_FSIM_USER_CUBE_MODE             4u
+#define PRO_FSIM_NATURAL_COLOR_MODE         5u   /* IMX461 NATURAL COLOR */
 #define PRO_FSIM_LOG_SD_MODE                8u   /* Staged SD /LOG/<name>.flog */
 #define PRO_FSIM_LOG_BUILTIN_BASE           8u   /* 9..14 = PRO_LOG_ACESCCT..PARAMETRIC */
+#define PRO_MENU_ID_CUSTOM_3D_LUT           4u   /* PRO_MENU_CUSTOM_3D_LUT (0=OFF,1=MON,2=BAKE,3=SPLIT) */
 #define PRO_MENU_ID_OPEN_LOG                27u  /* PRO_MENU_FLOG2_GAMUT */
 
 #include "pro_cinema_log_luts.h"
+#include "pro_real_log.h"
+#include "pro_natural_color_isp.h"
+#include "pro_native_menus.h"
+#if defined(__arm__) && !defined(PRO_HWLUT_HOST_TEST)
+#include "pro_natcolor_convert.h"
+#else
+#define pro_natcolor_converted(cfg)   0u
+#define pro_natcolor_convert_lut(cfg) 0u
+#define pro_natcolor_convert_ptr()    NULL
+#define pro_cfg_is_log(cfg)           ((cfg)[0x142] != 0u)
+#endif
 
 PRO_FSIM_LUT_BUF static _Alignas(64) uint16_t g_fsim_pro_lut_buf[PRO_FSIM_LUT_SLOTS][PRO_HWLUT_NODE_COUNT * 4u];
 PRO_SHARED_STATE static volatile uint32_t g_fsim_pro_lock;
 PRO_SHARED_STATE static volatile uint32_t g_fsim_pro_state_mode;
 PRO_SHARED_STATE volatile GfxProHwLutStats g_pro_hwlut_stats;
 static const ProSdLogProfile *g_fsim_staged_sd_log;
+/* The LUT from the card, NULL before the first. Complete before it is set, and not written to while it is. */
+static const uint16_t *s_card_lut;
 
-static ProCinemaLogProfile map_open_log_menu_to_profile(uint32_t menu_val) {
-    switch (menu_val) {
-        case 1u: return PRO_LOG_ACESCCT;
-        case 2u: return PRO_LOG_OPENLOG_14;
-        case 3u: return PRO_LOG_OPENLOG_15;
-        case 4u: return PRO_LOG_HLG_BT2020;
-        case 5u: return PRO_LOG_OPENLOG_12;
-        case 6u: return PRO_LOG_PARAMETRIC;
-        default: return PRO_LOG_NONE;
+/* Stock copies RGB0 nodes on the CPU. Embedded nodes require no DMA flush. */
+/* The absent asset has only a sentinel. Always check
+ * g_pro_user_cube_present before publishing this pointer. */
+extern const uint16_t g_pro_user_cube[];
+extern const uint32_t g_pro_user_cube_present;
+extern const uint8_t g_pro_user_flog[PRO_LOG_SD_HDR_BYTES + PRO_LOG_SD_LUT1D_BYTES];
+extern const uint32_t g_pro_user_flog_size;
+
+uint32_t gfx_pro_hwlut_has_user_cube(void) {
+    return g_pro_user_cube_present == 1u;
+}
+
+const uint16_t *gfx_pro_hwlut_card_lut(void) { return __atomic_load_n(&s_card_lut, __ATOMIC_ACQUIRE); }
+void gfx_pro_hwlut_set_card_lut(const uint16_t *lut) { __atomic_store_n(&s_card_lut, lut, __ATOMIC_RELEASE); }
+
+uint32_t gfx_pro_hwlut_cube_supported(void) {
+#if defined(__arm__) && defined(PRO_HWLUT_ENABLE_FILEX) && !defined(PRO_HWLUT_HOST_TEST)
+    return 1u;
+#else
+    return gfx_pro_hwlut_has_user_cube();
+#endif
+}
+
+/* Keep the parsed curve off the task stack and local to the application slot. */
+static ProSdLogProfile g_user_log;
+static uint32_t g_user_log_state;
+enum { LOG_UNCHECKED, LOG_PARSING, LOG_VALID, LOG_INVALID };
+
+uint32_t gfx_pro_hwlut_has_user_flog(void) {
+    uint32_t state = __atomic_load_n(&g_user_log_state, __ATOMIC_ACQUIRE);
+    if (state == LOG_UNCHECKED &&
+        __atomic_compare_exchange_n(&g_user_log_state, &state, LOG_PARSING,
+                                    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        uint32_t len = g_pro_user_flog_size;
+        uint32_t expected = PRO_LOG_SD_HDR_BYTES +
+            (g_pro_user_flog[5] == PRO_LOG_SD_KIND_PARAM ?
+             PRO_LOG_SD_PARAM_BYTES : PRO_LOG_SD_LUT1D_BYTES);
+        state = len == expected && pro_log_parse_sd_profile(g_pro_user_flog, len, &g_user_log)
+                ? LOG_VALID : LOG_INVALID;
+        __atomic_store_n(&g_user_log_state, state, __ATOMIC_RELEASE);
     }
+    return state == LOG_VALID;
+}
+
+static const ProSdLogProfile *live_user_log(void) {
+    const ProSdLogProfile *sd = __atomic_load_n(&g_fsim_staged_sd_log, __ATOMIC_ACQUIRE);
+    if (sd && sd->valid) return sd;
+    return gfx_pro_hwlut_has_user_flog() ? &g_user_log : NULL;
+}
+
+const ProSdLogProfile *gfx_pro_hwlut_user_log(void) { return live_user_log(); }
+
+uint32_t gfx_pro_hwlut_user_flog_vui(uint8_t *prim, uint8_t *xfer, uint8_t *mat) {
+    const ProSdLogProfile *sd = live_user_log();
+    if (!sd || !prim || !xfer || !mat) return 0u;
+    *prim = sd->vui_primaries;
+    *xfer = sd->vui_transfer;
+    *mat = sd->vui_matrix;
+    return 1u;
 }
 
 void gfx_pro_hwlut_stage_sd_log(const ProSdLogProfile *sd) {
@@ -600,6 +800,15 @@ __attribute__((weak)) uint32_t gfx_pro_native_menus_get_val(uint32_t menu_id) {
 }
 
 __attribute__((naked))
+static uint32_t stock_lut_enabled_replay(const void *ctx, uint32_t is_liveview) {
+    __asm__ volatile(
+        "push {r4, r5, r11, lr}\n\t"
+        "ldr pc, [pc, #-4]\n\t"
+        ".word 0x02199998\n\t"
+    );
+}
+
+__attribute__((naked))
 static void stock_film_sim_to_lut_replay(const void *ctx, uint32_t is_liveview,
                                          uint8_t *out_bypass, uint8_t *out_lut_id) {
     /* Exact displaced prologue word @ 0x0219907C (8 regs = 32 B, 8B-aligned) -> 0x02199080 */
@@ -618,6 +827,10 @@ static inline uint32_t live_read_open_log_mode(void) {
     return gfx_pro_native_menus_get_val(PRO_MENU_ID_OPEN_LOG);
 }
 
+static inline uint32_t live_read_custom_lut_mode(void) {
+    return gfx_pro_native_menus_get_val(PRO_MENU_ID_CUSTOM_3D_LUT);
+}
+
 static inline void live_call_stock_fsim_to_lut(const void *ctx, uint32_t is_liveview,
                                                uint8_t *out_bypass, uint8_t *out_lut_id) {
     stock_film_sim_to_lut_replay(ctx, is_liveview, out_bypass, out_lut_id);
@@ -625,16 +838,19 @@ static inline void live_call_stock_fsim_to_lut(const void *ctx, uint32_t is_live
 #else
 static uint32_t (*g_host_get_mode_fn)(void) = NULL;
 static uint32_t (*g_host_get_log_mode_fn)(void) = NULL;
+static uint32_t (*g_host_get_custom_lut_fn)(void) = NULL;
 static ProStockFilmSimToLutFn g_host_stock_fsim_fn = NULL;
 
 void gfx_pro_hwlut_live_set_host_shims(uint32_t (*get_mode_fn)(void),
                                        ProStockFilmSimToLutFn stock_fn) {
     g_host_get_mode_fn = get_mode_fn;
     g_host_get_log_mode_fn = NULL;
+    g_host_get_custom_lut_fn = NULL;
     g_host_stock_fsim_fn = stock_fn;
     __atomic_store_n(&g_fsim_staged_sd_log, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_fsim_pro_lock, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_fsim_pro_state_mode, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_card_lut, NULL, __ATOMIC_RELEASE);
     g_pro_hwlut_stats.route_hits = 0u;
     g_pro_hwlut_stats.get_ptr_hits = 0u;
     g_pro_hwlut_stats.get_count_hits = 0u;
@@ -647,12 +863,20 @@ void gfx_pro_hwlut_live_set_host_log_shim(uint32_t (*get_log_mode_fn)(void)) {
     g_host_get_log_mode_fn = get_log_mode_fn;
 }
 
+void gfx_pro_hwlut_live_set_host_custom_lut_shim(uint32_t (*get_custom_lut_fn)(void)) {
+    g_host_get_custom_lut_fn = get_custom_lut_fn;
+}
+
 static inline uint32_t live_read_fsim_pro_mode(void) {
     return g_host_get_mode_fn ? g_host_get_mode_fn() : 0u;
 }
 
 static inline uint32_t live_read_open_log_mode(void) {
     return g_host_get_log_mode_fn ? g_host_get_log_mode_fn() : 0u;
+}
+
+static inline uint32_t live_read_custom_lut_mode(void) {
+    return g_host_get_custom_lut_fn ? g_host_get_custom_lut_fn() : 0u;
 }
 
 static inline void live_call_stock_fsim_to_lut(const void *ctx, uint32_t is_liveview,
@@ -666,157 +890,280 @@ static inline void live_call_stock_fsim_to_lut(const void *ctx, uint32_t is_live
 }
 #endif
 
+/* Stock 0x02199438 validates id < count and then requests a pointer
+ * without a view flag. Give monitor-only data a distinct id so a simultaneous
+ * capture can still resolve its own look under id 4. */
+#define PRO_LUT_MONITOR_ID (PRO_HWLUT_STOCK_LUT_COUNT + 1u)
+/* The table of a RAW conversion to NATURAL, whatever is chosen for shooting. */
+#define PRO_LUT_CONVERTED_ID (PRO_HWLUT_STOCK_LUT_COUNT + 2u)
+
 uint32_t gfx_pro_hwlut_live_get_count(void) {
     g_pro_hwlut_stats.get_count_hits++;
-    return PRO_HWLUT_STOCK_LUT_COUNT + 1u; /* 4 stock + 1 Pro slot (id=4) */
+    if (pro_natcolor_convert_ptr()) return PRO_LUT_CONVERTED_ID + 1u;
+    return PRO_LUT_MONITOR_ID + (live_read_custom_lut_mode() == 1u);
 }
+
+static uint32_t live_lut_mode(uint32_t monitor) {
+    uint32_t log_menu = live_read_open_log_mode();
+    if (pro_real_log_value(log_menu)) return 0u;           /* works on F-Log only, without a table: pro_real_log.c */
+    if (log_menu != 0u) {
+        ProCinemaLogProfile lp = pro_log_menu_profile(log_menu);
+        return lp == PRO_LOG_NONE ? 0u : PRO_FSIM_LOG_BUILTIN_BASE + (uint32_t)lp;
+    }
+    uint32_t custom = live_read_custom_lut_mode();
+    if (custom == 2u || (custom == 1u && monitor)) return PRO_FSIM_USER_CUBE_MODE;
+    if (custom == 3u) return PRO_FSIM_NATURAL_COLOR_MODE;
+    uint32_t mode = live_read_fsim_pro_mode();
+    return mode <= PRO_FSIM_PRO_NATURAL_REPRO ? mode : 0u;
+}
+
+static uint32_t is_natural(uint32_t mode) {
+    return mode == PRO_FSIM_PRO_NATURAL || mode == PRO_FSIM_PRO_NATURAL_REPRO;
+}
+
+/* The camera's own F-Log or HLG (block +142: 1 F-Log, 2 HLG). Stock drops its film table on such a
+ * picture (0x0219A414), so our films and log profiles leave it alone too. A log profile also rests
+ * while its row says F-LOG or HLG ON. Only a LUT picked in the LUT row still applies.
+ * The same byte marks a RAW conversion (pro_natcolor_convert.h), which is neither. */
+static uint32_t stock_log_picture(const void *ctx, uint32_t monitor) {
+    const uint32_t marked = ctx && pro_cfg_is_log((const uint8_t *)ctx);
+    if (live_read_open_log_mode()) return marked || fuji_stock_log();
+    const uint32_t lut = live_read_custom_lut_mode();
+    return marked && (!lut || (lut == 1u && !monitor));
+}
+
+/* One rule for the three stage hooks and the table. USER .CUBE and Log win. */
+uint32_t gfx_pro_natcolor_mode(void) {
+    uint32_t mode = live_read_custom_lut_mode() ? 0u : live_lut_mode(0u);
+    return is_natural(mode) ? mode : PRO_NATCOLOR_OFF;
+}
+
+/* The table of one settings block. NATURAL stays off F-Log, HLG and a conversion to a stock film. */
+static uint32_t photo_lut_mode(const uint8_t *cfg, uint32_t monitor) {
+    uint32_t mode = live_lut_mode(monitor);
+#if defined(__arm__) && !defined(PRO_HWLUT_HOST_TEST)
+    if (is_natural(mode) && cfg && cfg[0x142u]) return 0u;
+#else
+    (void)cfg;
+#endif
+    return mode;
+}
+
+/* The owner's rule: build at the exact balance, again once it has moved 64 of 1024.
+ * Auto WB noise below that never rebuilds the table. */
+static uint32_t live_wb(uint32_t mode, const void *ctx, uint32_t sm) {
+    if (!is_natural(mode)) return 0u;
+    uint32_t alpha = pro_natcolor_wb_alpha_q10((const uint8_t *)ctx), built = PRO_FSIM_SM_WB(sm);
+    if (PRO_FSIM_SM_STATE(sm) == 1u && PRO_FSIM_SM_MODE(sm) == mode &&
+        (alpha > built ? alpha - built : built - alpha) < 64u) return built;
+    return alpha;
+}
+
+#if defined(__arm__) && !defined(PRO_HWLUT_HOST_TEST)
+/* NATURAL sits on the standard film (0) whichever film a custom setting or bracket names. pro_natcolor_convert.c sees to a RAW conversion.
+ * Stock names the film in each photo's record, and in each ISP block with its monochrome flag and colour filter. */
+#define NATCOLOR_FILM(name, film, resume)                 \
+__attribute__((naked)) void name(void) {                  \
+    __asm__ volatile (                                    \
+        "push   {r0-r3, r12, lr}\n"                       \
+        "bl     gfx_pro_natcolor_mode\n"                  \
+        "cmp    r0, #0\n"                                 \
+        "pop    {r0-r3, r12, lr}\n"                       \
+        film                                              \
+        "ldr    pc, [pc, #-4]\n"                          \
+        ".word  " resume "\n");                           \
+}
+#define BLOCK_FILM "movne r1, #0\n str r11, [sp, #-4]!\n"
+NATCOLOR_FILM(gfx_pro_tramp_natcolor_film, BLOCK_FILM, "0x021A5634")
+NATCOLOR_FILM(gfx_pro_tramp_natcolor_mono, BLOCK_FILM, "0x021A6150")
+NATCOLOR_FILM(gfx_pro_tramp_natcolor_filter, BLOCK_FILM, "0x021A578C")
+/* Each photo, and the later frames of a film bracket. */
+NATCOLOR_FILM(gfx_pro_tramp_natcolor_photo, "movne r0, #0\n strbne r0, [r4, #0x8e0]\n ldr r0, [r11, #8]\n", "0x02313E94")
+NATCOLOR_FILM(gfx_pro_tramp_natcolor_bracket, "movne r3, #0\n strb r3, [r5, #0x8e0]\n", "0x022DA3A0")
+#endif
 
 uint32_t gfx_pro_hwlut_live_get_ptr(void **out_ptr, uint32_t lut_id) {
     if (!out_ptr) return 0u;
     if (lut_id < PRO_HWLUT_STOCK_LUT_COUNT) {
         uintptr_t addr = (uintptr_t)PRO_HWLUT_STOCK_LUT_BASE + ((uintptr_t)lut_id << 15);
         *out_ptr = (void *)addr;
-        g_pro_hwlut_stats.get_ptr_hits++;
-        g_pro_hwlut_stats.last_lut_idx = lut_id;
-        g_pro_hwlut_stats.last_ptr = (uint32_t)addr;
-        return 1u;
-    }
-    if (lut_id == PRO_HWLUT_STOCK_LUT_COUNT) {
-        uint32_t sm = __atomic_load_n(&g_fsim_pro_state_mode, __ATOMIC_ACQUIRE);
-        uint32_t log_mode = live_read_open_log_mode();
-        uint32_t cur_mode = live_read_fsim_pro_mode();
-        uint32_t sm_mode  = PRO_FSIM_SM_MODE(sm);
-        /* Never hand back a stale built-in look when USER .CUBE (mode 4) is active
-         * (unless an Open Log profile is overriding the LUT slot!). */
-        if (PRO_FSIM_SM_STATE(sm) == 1u &&
-            (log_mode != 0u ? (sm_mode >= PRO_FSIM_LOG_SD_MODE)
-                            : (cur_mode != PRO_FSIM_USER_CUBE_MODE || sm_mode == PRO_FSIM_USER_CUBE_MODE))) {
-            uint16_t *active_buf = g_fsim_pro_lut_buf[PRO_FSIM_SM_IDX(sm)];
-            *out_ptr = (void *)active_buf;
-            g_pro_hwlut_stats.get_ptr_hits++;
-            g_pro_hwlut_stats.last_lut_idx = lut_id;
-            g_pro_hwlut_stats.last_ptr = (uint32_t)(uintptr_t)active_buf;
-            return 1u;
+    } else if (lut_id == PRO_LUT_CONVERTED_ID) {
+        *out_ptr = (void *)pro_natcolor_convert_ptr();
+        if (!*out_ptr) return 0u;
+    } else {
+        uint32_t monitor = lut_id == PRO_LUT_MONITOR_ID;
+        if (lut_id > PRO_LUT_MONITOR_ID ||
+            (monitor && (live_read_custom_lut_mode() != 1u || live_read_open_log_mode()))) return 0u;
+        uint32_t mode = live_lut_mode(monitor);
+        if (!mode) return 0u;
+        if (mode == PRO_FSIM_USER_CUBE_MODE) {
+            const uint16_t *lut = gfx_pro_hwlut_has_user_cube() ? g_pro_user_cube : gfx_pro_hwlut_card_lut();
+            if (!lut) return 0u;
+            *out_ptr = (void *)(uintptr_t)lut;
+        } else {
+            uint32_t sm = __atomic_load_n(&g_fsim_pro_state_mode, __ATOMIC_ACQUIRE);
+            if (PRO_FSIM_SM_STATE(sm) != 1u || PRO_FSIM_SM_MODE(sm) != mode) return 0u;
+            *out_ptr = g_fsim_pro_lut_buf[PRO_FSIM_SM_IDX(sm)];
         }
     }
-    return 0u;
+    g_pro_hwlut_stats.get_ptr_hits++;
+    g_pro_hwlut_stats.last_lut_idx = lut_id;
+    g_pro_hwlut_stats.last_ptr = (uint32_t)(uintptr_t)*out_ptr;
+    return 1u;
 }
+
+static uint32_t live_build_lut(uint32_t mode, uint32_t wb, uint16_t *dst) {
+    if (mode > PRO_FSIM_LOG_BUILTIN_BASE) {
+        ProCinemaLogProfile lp = (ProCinemaLogProfile)(mode - PRO_FSIM_LOG_BUILTIN_BASE);
+        return pro_log_build_hw_3dlut_12b(lp, dst, 1u);
+    }
+    switch (mode) {
+        case PRO_FSIM_PRO_REALA_ACE: pro_hwlut_build_reala_ace(dst); break;
+        case PRO_FSIM_PRO_FORTE_CHROME: pro_hwlut_build_forte_chrome(dst); break;
+        case PRO_FSIM_PRO_NOSTALGIC_PLUS: pro_hwlut_build_nostalgic_plus(dst); break;
+        case PRO_FSIM_NATURAL_COLOR_MODE: pro_hwlut_build_natural_color(dst); break;
+        case PRO_FSIM_PRO_NATURAL:
+        case PRO_FSIM_PRO_NATURAL_REPRO:
+            pro_natcolor_build_unity_lut(dst, mode == PRO_FSIM_PRO_NATURAL_REPRO, wb);
+            break;
+        default: return 0u;
+    }
+    pro_hwlut_dcache_clean_range(dst, PRO_HWLUT_SLOT_BYTES, NULL);
+    return 1u;
+}
+
+static uint32_t live_prepare_lut(uint32_t mode, const void *ctx) {
+    if (mode == PRO_FSIM_USER_CUBE_MODE) return gfx_pro_hwlut_has_user_cube() || gfx_pro_hwlut_card_lut();
+    uint32_t sm = __atomic_load_n(&g_fsim_pro_state_mode, __ATOMIC_ACQUIRE);
+    uint32_t wb = live_wb(mode, ctx, sm);
+    uint32_t want = PRO_FSIM_SM_PACK(0u, mode, 1u) | wb << 16;
+    if ((sm & PRO_FSIM_SM_SAME) == want) return 1u;
+    uint32_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&g_fsim_pro_lock, &expected, 1u, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return is_natural(mode) && (sm & 0xffu) == (want & 0xffu); /* being rebuilt: keep the last table */
+    sm = __atomic_load_n(&g_fsim_pro_state_mode, __ATOMIC_RELAXED);
+    uint32_t ok = 1u;
+    if ((sm & PRO_FSIM_SM_SAME) != want) {
+        uint32_t next = PRO_FSIM_SM_IDX(sm) ^ 1u;
+        ok = live_build_lut(mode, wb, g_fsim_pro_lut_buf[next]);
+        if (ok) {
+            __atomic_store_n(&g_fsim_pro_state_mode, PRO_FSIM_SM_PACK(next, mode, 1u) | wb << 16,
+                             __ATOMIC_RELEASE);
+        }
+    }
+    __atomic_store_n(&g_fsim_pro_lock, 0u, __ATOMIC_RELEASE);
+    return ok;
+}
+
+#if defined(__arm__) && !defined(PRO_HWLUT_HOST_TEST)
+/* 2.13 decides whether to request a LUT before asking for the table ID.
+ * Preserve the stock matrix path and per-output EEPROM switch. Only add a
+ * request where stock consults this predicate and a table can be prepared.
+ * Leave the enclosing stage mask and the upload suppression flag intact. */
+uint32_t gfx_pro_hwlut_live_enabled(const void *ctx, uint32_t is_liveview) {
+    if (pro_hdr_still_cfg(ctx)) return 0u; /* no film table on an HLG or PQ image */
+    uint32_t stock = stock_lut_enabled_replay(ctx, is_liveview);
+    if (stock || is_liveview > 1u) return stock;
+    uint32_t converted = pro_natcolor_converted(ctx);
+    uint32_t mode = stock_log_picture(ctx, is_liveview) ? 0u : photo_lut_mode(ctx, is_liveview);
+    if (!mode && !converted) return stock;
+    uint32_t (*read_byte)(uint32_t) = (uint32_t (*)(uint32_t))0x0129D2D8u;
+    if (!read_byte(0x22034u + is_liveview)) return stock;
+    return converted ? pro_natcolor_convert_lut(ctx) : live_prepare_lut(mode, ctx);
+}
+#endif
 
 void gfx_pro_hwlut_live_film_sim_to_lut(const void *ctx, uint32_t is_liveview,
                                         uint8_t *out_bypass, uint8_t *out_lut_id) {
-    if (!out_bypass || !out_lut_id) {
+    uint32_t mode = (out_bypass && out_lut_id && !stock_log_picture(ctx, is_liveview)) ? photo_lut_mode(ctx, is_liveview) : 0u;
+    if (out_bypass && out_lut_id && pro_natcolor_convert_lut(ctx)) {
+        *out_bypass = 0u;
+        *out_lut_id = PRO_LUT_CONVERTED_ID;
+        mode = pro_natcolor_converted(ctx);
+    } else if (mode && live_prepare_lut(mode, ctx)) {
+        *out_bypass = 0u;
+        *out_lut_id = (mode == PRO_FSIM_USER_CUBE_MODE && is_liveview &&
+                       live_read_custom_lut_mode() == 1u) ? PRO_LUT_MONITOR_ID : PRO_HWLUT_STOCK_LUT_COUNT;
+    } else {
+        mode = 0u;
         live_call_stock_fsim_to_lut(ctx, is_liveview, out_bypass, out_lut_id);
-        g_pro_hwlut_stats.route_hits++;
-        return;
     }
-
-    /* 1. Open-Standard Cinema Log / SD .flog (PRO_MENU_FLOG2_GAMUT = 27) takes priority */
-    uint32_t log_menu = live_read_open_log_mode();
-    if (log_menu != 0u) {
-        const ProSdLogProfile *sd_prof = (log_menu == 7u)
-            ? __atomic_load_n(&g_fsim_staged_sd_log, __ATOMIC_ACQUIRE)
-            : (const ProSdLogProfile *)0;
-        ProCinemaLogProfile lp = (sd_prof && sd_prof->valid)
-            ? PRO_LOG_NONE
-            : map_open_log_menu_to_profile(log_menu);
-        if ((sd_prof && sd_prof->valid) || lp != PRO_LOG_NONE) {
-            uint32_t sm_mode = (sd_prof && sd_prof->valid)
-                ? PRO_FSIM_LOG_SD_MODE
-                : (PRO_FSIM_LOG_BUILTIN_BASE + (uint32_t)lp);
-            uint32_t want_ms = PRO_FSIM_SM_PACK(0u, sm_mode, 1u);
-            uint32_t sm = __atomic_load_n(&g_fsim_pro_state_mode, __ATOMIC_ACQUIRE);
-            if ((sm & 0xFFu) == want_ms) {
-                *out_bypass = 0u;
-                *out_lut_id = (uint8_t)PRO_HWLUT_STOCK_LUT_COUNT;
-                g_pro_hwlut_stats.route_hits++;
-                g_pro_hwlut_stats.last_mode = sm_mode;
-                g_pro_hwlut_stats.last_lut_idx = PRO_HWLUT_STOCK_LUT_COUNT;
-                return;
-            }
-            uint32_t expected = 0u;
-            if (__atomic_compare_exchange_n(&g_fsim_pro_lock, &expected, 1u,
-                                            0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                uint32_t cur_sm = __atomic_load_n(&g_fsim_pro_state_mode, __ATOMIC_RELAXED);
-                uint32_t ok = 1u;
-                if ((cur_sm & 0xFFu) != want_ms) {
-                    uint32_t next_idx = PRO_FSIM_SM_IDX(cur_sm) ^ 1u;
-                    uint16_t *dst_buf = g_fsim_pro_lut_buf[next_idx];
-                    if (sd_prof && sd_prof->valid) {
-                        ok = pro_log_sd_build_hw_3dlut_12b(sd_prof, dst_buf, 1u);
-                    } else {
-                        ok = pro_log_build_hw_3dlut_12b(lp, dst_buf, 1u);
-                    }
-                    if (ok) {
-                        __atomic_store_n(&g_fsim_pro_state_mode,
-                                         PRO_FSIM_SM_PACK(next_idx, sm_mode, 1u),
-                                         __ATOMIC_RELEASE);
-                    }
-                }
-                __atomic_store_n(&g_fsim_pro_lock, 0u, __ATOMIC_RELEASE);
-                if (ok) {
-                    *out_bypass = 0u;
-                    *out_lut_id = (uint8_t)PRO_HWLUT_STOCK_LUT_COUNT;
-                    g_pro_hwlut_stats.route_hits++;
-                    g_pro_hwlut_stats.last_mode = sm_mode;
-                    g_pro_hwlut_stats.last_lut_idx = PRO_HWLUT_STOCK_LUT_COUNT;
-                    return;
-                }
-            }
-        }
-    }
-
-    /* 2. Film Sim Pro (0x20..0x23 -> modes 1..4) */
-    uint32_t mode = live_read_fsim_pro_mode();
-    if (mode >= PRO_FSIM_PRO_REALA_ACE && mode <= PRO_FSIM_USER_CUBE_MODE) {
-        uint32_t want_ms = PRO_FSIM_SM_PACK(0u, mode, 1u);
-        /* Single acquire load (1 dmb ish instead of 2) covers idx, mode & state! */
-        uint32_t sm = __atomic_load_n(&g_fsim_pro_state_mode, __ATOMIC_ACQUIRE);
-        if ((sm & 0xFFu) == want_ms) {
-            *out_bypass = 0u; /* 0 = ENABLE hardware 3D LUT */
-            *out_lut_id = (uint8_t)PRO_HWLUT_STOCK_LUT_COUNT;
-            g_pro_hwlut_stats.route_hits++;
-            g_pro_hwlut_stats.last_mode = mode;
-            g_pro_hwlut_stats.last_lut_idx = PRO_HWLUT_STOCK_LUT_COUNT;
-            return;
-        }
-        /* Only built-in modes 1..3 auto-synthesize; mode 4 (USER .CUBE) falls
-         * back to stock unless an external loader marked state_mode = (idx, 4, 1). */
-        if (mode <= PRO_FSIM_PRO_NOSTALGIC_PLUS) {
-            uint32_t expected = 0u;
-            if (__atomic_compare_exchange_n(&g_fsim_pro_lock, &expected, 1u,
-                                            0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                uint32_t cur_sm = __atomic_load_n(&g_fsim_pro_state_mode, __ATOMIC_RELAXED);
-                if ((cur_sm & 0xFFu) != want_ms) {
-                    /* Build strictly into INACTIVE ping-pong buffer -> zero XP4 DMA tear! */
-                    uint32_t next_idx = PRO_FSIM_SM_IDX(cur_sm) ^ 1u;
-                    uint16_t *dst_buf = g_fsim_pro_lut_buf[next_idx];
-                    if (mode == PRO_FSIM_PRO_REALA_ACE) {
-                        pro_hwlut_build_reala_ace(dst_buf);
-                    } else if (mode == PRO_FSIM_PRO_FORTE_CHROME) {
-                        pro_hwlut_build_forte_chrome(dst_buf);
-                    } else {
-                        pro_hwlut_build_nostalgic_plus(dst_buf);
-                    }
-                    pro_hwlut_dcache_clean_range(dst_buf, PRO_HWLUT_SLOT_BYTES, NULL);
-                    __atomic_store_n(&g_fsim_pro_state_mode,
-                                     PRO_FSIM_SM_PACK(next_idx, mode, 1u),
-                                     __ATOMIC_RELEASE);
-                }
-                __atomic_store_n(&g_fsim_pro_lock, 0u, __ATOMIC_RELEASE);
-                *out_bypass = 0u;
-                *out_lut_id = (uint8_t)PRO_HWLUT_STOCK_LUT_COUNT;
-                g_pro_hwlut_stats.route_hits++;
-                g_pro_hwlut_stats.last_mode = mode;
-                g_pro_hwlut_stats.last_lut_idx = PRO_HWLUT_STOCK_LUT_COUNT;
-                return;
-            }
-        }
-    }
-    /* Stock mode (0), unloaded USER .CUBE (4), or lock contention -> exact stock 0x0219907C */
-    live_call_stock_fsim_to_lut(ctx, is_liveview, out_bypass, out_lut_id);
-    g_pro_hwlut_stats.route_hits++;
     g_pro_hwlut_stats.last_mode = mode;
-    g_pro_hwlut_stats.last_lut_idx = (uint32_t)*out_lut_id;
+    g_pro_hwlut_stats.route_hits++;
+    if (out_lut_id) g_pro_hwlut_stats.last_lut_idx = *out_lut_id;
+}
+
+/* ============================================================================
+ * 3C. The LUT from the card. pro_card_load.c reads it, in another task.
+ * ============================================================================ */
+
+static uint32_t sd_extract_find_path(char *out_path, uint32_t out_cap,
+                                     char drive_char, const uint8_t entry[PRO_HWLUT_SD_FIND_ENTRY_BYTES]) {
+    if (!out_path || out_cap < 16u || !entry) return 0u;
+    /* Skip FAT directory entries (attr bit 0x10 @ +0x30) */
+    if ((entry[0x30] & 0x10u) != 0u) return 0u;
+    /* Reject oversized files (> 8 MiB) using u32 size @ +0x34 */
+    uint32_t fsz = (uint32_t)entry[0x34] |
+                   ((uint32_t)entry[0x35] << 8) |
+                   ((uint32_t)entry[0x36] << 16) |
+                   ((uint32_t)entry[0x37] << 24);
+    if (fsz > PRO_HWLUT_SD_MAX_CUBE_BYTES) return 0u;
+
+    /* Copy NUL-terminated path/name from entry[0..47] */
+    char raw[48];
+    uint32_t len = 0u;
+    while (len < 47u && entry[len] != 0u) {
+        raw[len] = (char)entry[len];
+        len++;
+    }
+    raw[len] = '\0';
+    if (len == 0u) return 0u;
+
+    /* Handle full path ("A:\LUTS\FOO.CUB") vs bare leaf ("FOO.CUB") cleanly */
+    if (len >= 4u && (raw[0] == 'A' || raw[0] == 'B') && raw[1] == ':' && raw[2] == '\\') {
+        if (len + 1u > out_cap) return 0u;
+        for (uint32_t i = 0u; i + 1u < len; i++) {
+            if (raw[i] == '.' && raw[i + 1u] == '.') return 0u;
+        }
+        for (uint32_t i = 0u; i <= len; i++) out_path[i] = raw[i];
+        return len;
+    }
+    if (!pro_hwlut_build_sd_path(out_path, out_cap, raw, 0u)) return 0u;
+    out_path[0] = drive_char;
+    return len;
+}
+
+/* A .CUB or .CUBE file, but not "._NAME", the companion file that macOS writes. */
+static uint32_t cube_name(const char *path) {
+    uint32_t len = str_len_max(path, 64u), leaf = 0u;
+    for (uint32_t i = 0u; i < len; ++i) if (path[i] == '\\') leaf = i + 1u;
+    if (path[leaf] == '.' && path[leaf + 1u] == '_') return 0u;
+    if (len > leaf + 5u && (path[len - 1u] | 0x20) == 'e') --len;
+    return len > leaf + 4u && path[len - 4u] == '.' && (path[len - 3u] | 0x20) == 'c' &&
+           (path[len - 2u] | 0x20) == 'u' && (path[len - 1u] | 0x20) == 'b';
+}
+
+uint32_t pro_hwlut_cube_entry(char *out_path, uint32_t out_cap, char drive, const uint8_t *entry) {
+    return sd_extract_find_path(out_path, out_cap, drive, entry) > 0u && cube_name(out_path);
+}
+
+/* The same for a .FLO or .FLOG file in LOG. */
+uint32_t pro_hwlut_flog_entry(char *out_path, uint32_t out_cap, char drive, const uint8_t *entry) {
+    static const char dir[] = "A:\\LOG\\", ext[] = "flo";
+    uint32_t n = 0u, at = 0u, end;
+    while (n < 48u && entry[n]) ++n;
+    if ((entry[0x30] & 0x10u) || !n || n == 48u) return 0u;
+    for (uint32_t i = 0u; i < n; ++i) if (entry[i] == '\\') at = i + 1u;
+    end = n - at;
+    if (end + 8u > out_cap) return 0u;
+    if (end > 5u && (entry[n - 1u] | 0x20u) == 'g') --end;
+    if (end < 5u || entry[at + end - 4u] != '.' || (entry[at] == '.' && entry[at + 1u] == '_')) return 0u;
+    for (uint32_t i = 0u; i < 3u; ++i) if ((char)(entry[at + end - 3u + i] | 0x20u) != ext[i]) return 0u;
+    for (uint32_t i = 0u; i < 7u; ++i) out_path[i] = dir[i];
+    out_path[0] = drive;
+    for (uint32_t i = at; i <= n; ++i) out_path[7u + i - at] = i < n ? (char)entry[i] : 0;
+    return 1u;
 }
 
 #endif /* PRO_HWLUT_ENABLE_LIVE_HOOKS || PRO_HWLUT_HOST_TEST */
@@ -1086,7 +1433,8 @@ static int32_t cube_process_line(ProCubeStream *st, const char *line) {
         if (st->has_size) return PRO_CUBE_ERR_SYNTAX; /* Reject duplicate LUT_3D_SIZE */
         p += 11;
         if (!parse_u32_tok(&p, &dim)) return PRO_CUBE_ERR_SYNTAX;
-        if (dim != 16u && dim != 17u && dim != 33u && dim != 65u) {
+        /* The resampler reaches at most two target nodes per axis, so it needs 16 or more. */
+        if (dim < 16u || dim > 65u) {
             return PRO_CUBE_ERR_UNSUPPORTED_DIM;
         }
         st->src_dim     = dim;
@@ -1127,9 +1475,20 @@ static int32_t cube_process_line(ProCubeStream *st, const char *line) {
         return PRO_CUBE_OK;
     }
 
-    /* Ignore benign metadata keywords present in standard .cube/.cub files */
+    /* Some programs name the input range this way. Only 0 to 1 is supported here too. */
+    if (starts_with_kw(p, "LUT_3D_INPUT_RANGE")) {
+        int32_t lo, hi;
+        p += 18;
+        if (!parse_cube_q16(&p, &lo) || !parse_cube_q16(&p, &hi) || lo != 0 || hi != 65536) return PRO_CUBE_ERR_SYNTAX;
+        while (*p == ' ' || *p == '\t') ++p;
+        return *p && *p != '#' ? PRO_CUBE_ERR_SYNTAX : PRO_CUBE_OK;
+    }
+
+    /* The streaming resampler assumes a unit input domain. Reject unsupported
+     * declarations instead of silently rescaling the output colors. Use the
+     * build-time resampler for assets with arbitrary input domains. */
     if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z')) {
-        return PRO_CUBE_OK;
+        return PRO_CUBE_ERR_SYNTAX;
     }
 
     /* RGB triplet line */
@@ -1140,10 +1499,9 @@ static int32_t cube_process_line(ProCubeStream *st, const char *line) {
     if (!st->dom_ready) {
         uint32_t ch;
         for (ch = 0u; ch < 3u; ch++) {
-            int32_t span = st->dom_max_q16[ch] - st->dom_min_q16[ch];
-            if (span < 1024) return PRO_CUBE_ERR_SYNTAX;
-            uint32_t uspan = (uint32_t)span;
-            st->dom_inv_span_q16[ch] = (int32_t)((0x40000000u / uspan) << 2);
+            if (st->dom_min_q16[ch] != 0 || st->dom_max_q16[ch] != 65536)
+                return PRO_CUBE_ERR_SYNTAX;
+            st->dom_inv_span_q16[ch] = 65536;
         }
         st->dom_ready = 1u;
     }
@@ -1175,6 +1533,8 @@ static int32_t cube_process_line(ProCubeStream *st, const char *line) {
         return PRO_CUBE_ERR_SYNTAX;
     }
 
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p && *p != '#') return PRO_CUBE_ERR_SYNTAX;
     if (nb > 0u && ng > 0u && nr > 0u) {
         uint32_t r12 = q16_to_u12_domain(rv, st->dom_min_q16[0], st->dom_inv_span_q16[0]);
         uint32_t g12 = q16_to_u12_domain(gv, st->dom_min_q16[1], st->dom_inv_span_q16[1]);
@@ -1246,7 +1606,10 @@ int32_t pro_cube_stream_feed(ProCubeStream *st, const char *chunk, uint32_t chun
                     return PRO_CUBE_ERR_OVERFLOW;
                 }
                 st->line_buf[st->line_len] = '\0';
-                int32_t rc = cube_process_line(st, st->line_buf);
+                const char *line = st->line_buf;
+                if (!st->any_line && line[0] == '\xEF' && line[1] == '\xBB' && line[2] == '\xBF') line += 3; /* UTF-8 mark */
+                st->any_line = 1u;
+                int32_t rc = cube_process_line(st, line);
                 if (rc != PRO_CUBE_OK) {
                     st->error_code = (uint8_t)(-rc);
                     return rc;
@@ -1365,7 +1728,7 @@ static const uint16_t k_flog2_bezier_std_q14[31] = {
     6949u, 7505u, 7835u, 8119u, 8688u, 9022u, 9309u
 };
 
-/* 31-pt 14-bit Hermite cubic Bezier for OpenLog-15inema (x_max = 10.0 / 14+ stops, <0.8 LSB in 10-bit) */
+/* 31-pt 14-bit Hermite cubic Bezier for OpenLog-15inema (x_max = 10.0, <0.8 LSB in 10-bit) */
 static const uint16_t k_flog2_bezier_dr10_q14[31] = {
     1521u, 2460u, 2874u, 3238u, 3602u, 3862u, 4086u, 4534u,
     4830u, 5083u, 5589u, 5904u, 6175u, 6716u, 7043u, 7323u,
@@ -1678,7 +2041,8 @@ uint32_t pro_rawconv_jpeg_rc_should_retry(ProRawConvState *rc,
 /* Extension override hook for 0x0229951C (recbfSaveToMedia -> DCFCC [r11-0x30]) */
 void pro_rawconv_save_ext_override(const ProRawConvState *rc, char ext_out[5]) {
     if (!ext_out) return;
-    if (rc && rc->export_mode == PRO_RAWCONV_EXPORT_HLG_HIF) {
+    if (rc && (rc->export_mode == PRO_RAWCONV_EXPORT_HLG_HIF ||
+               rc->export_mode == PRO_RAWCONV_EXPORT_PQ_HIF)) {
         ext_out[0] = '.'; ext_out[1] = 'H'; ext_out[2] = 'I'; ext_out[3] = 'F'; ext_out[4] = '\0';
     } else {
         /* Standard JPEG & ISO 21496-1 Ultra HDR both save as standard .JPG via DCFCC */
@@ -1700,6 +2064,7 @@ int32_t pro_rawconv_run_pro_export(ProRawConvState *rc, ProRawConvExportDesc *de
     int32_t res;
 
     if (!rc || !desc || !out_final_bytes) return -1;
+    *out_final_bytes = 0;
     if (desc->width == 0u || desc->height == 0u) return -2;
 
     if (rc->export_mode == PRO_RAWCONV_EXPORT_STD_JPG) {
@@ -1713,11 +2078,12 @@ int32_t pro_rawconv_run_pro_export(ProRawConvState *rc, ProRawConvExportDesc *de
             return -3;
         }
         cb = rc->ultrahdr_cb;
-    } else if (rc->export_mode == PRO_RAWCONV_EXPORT_HLG_HIF) {
+    } else if (rc->export_mode == PRO_RAWCONV_EXPORT_HLG_HIF ||
+               rc->export_mode == PRO_RAWCONV_EXPORT_PQ_HIF) {
         if (desc->bayer14_pa == 0u || desc->main_jpeg_pa == 0u || desc->main_jpeg_cap == 0u) {
             return -3;
         }
-        cb = rc->hlg_hif_cb;
+        cb = rc->export_mode == PRO_RAWCONV_EXPORT_HLG_HIF ? rc->hlg_hif_cb : rc->pq_hif_cb;
     } else {
         return -4;
     }

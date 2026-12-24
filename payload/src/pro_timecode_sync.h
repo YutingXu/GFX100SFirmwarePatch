@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S Pro v0.1 — Timecode Engine (RTC Auto-Jam, QuickTime `tmcd`,
  * SMPTE 12M LTC Biphase-Mark Audio Encoder & EVF/Top-LCD Telemetry Bridge)
@@ -13,8 +14,8 @@
  *   - 0x012106C4 : RTC datetime getter (`void fn(u8 dt[6])` -> 0x01211D84, TZ-adjusted;
  *                  raw 6B RTC cache @ 0x018796B8 `[yy,mm,dd,hh,min,sec]`)
  *   - 0x020B12F8 : Live TC getter (`u32 fn(u16 hhmmssff[4])` -> 0x021F92C8)
- *   - 0x02F3BDEC : Movie recorder singleton ptr (`+0xFA0`=u32 frame, `+0xFA4`=active,
- *                  `+0xFA5`=fps_enum [1/2=24,3/5=25,4/6=30], `+0xFA6`=drop_frame)
+ *   - 0x02F3BDEC : Movie recorder singleton ptr (`+0xF94`=queued, `+0xF98`=frame,
+ *                  `+0xF9C`=last frame of the day, `+0xFA4`=flags, 0x040000 at 29.97 DF)
  *   - 0x01C9844E : Mode mirror (`0x01C97EB8+0x596`: [COUNTUP, DROPFRAME, HDMI])
  *   - 0x01CBF024 : TC source mode (`0x01CBEB70+0x4B4`: 1=RTC FreeRun, 2=Manual Start)
  *   - 0x01CC5DB8 : graphicHdmiSetTc*() return code (`0x01CC5B70+0x248`, 0=OK; NOT live TC)
@@ -182,6 +183,12 @@ uint32_t pro_tc_ltc_render_ch_s24le(const ProLtcFrame80 *ltc,
 uint32_t pro_tc_live_tick_from(const ProTcLiveSources *src,
                                ProTcLiveCtrl *ctrl,
                                ProTcTelem *telem);
+
+/* 0 = stock passthrough, 1 = display, 2 = display + replace right channel. */
+void gfx_pro_tc_set_menu_mode(uint32_t mode);
+uint32_t gfx_pro_tc_ltc_requested(void);
+/* Atomic LCD snapshot. Bit 31 marks valid HH MM SS FF bytes (MSB first). */
+uint32_t gfx_pro_tc_display_word(void);
 
 /* Fail-open live tick reading stock GFX100S 2.13 RAM (RTC cache 0x018796B8,
  * HDMI TC rc 0x01CC5DB8, modes 0x01C9844E, recmvr singleton 0x02F3BDEC).

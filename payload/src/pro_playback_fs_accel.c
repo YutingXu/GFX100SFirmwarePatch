@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S 2.13 Playback Accelerator, Safe FS Cache Expander & Pro-Style
  * Toggleable Playback Focus-Box Overlay.
@@ -9,6 +10,9 @@
 
 #include "pro_playback_fs_accel.h"
 #include "pro_ab_slots.h"
+#include "pro_live_tint.h"
+#include "pro_overlay_text.h"
+#include "pro_ui_style.h"
 #ifndef PRO_SHARED_STATE
 #if defined(__arm__) && !defined(PRO_PB_HOST_TEST)
 #define PRO_SHARED_STATE __attribute__((section(".pro_shared_state")))
@@ -73,11 +77,6 @@ static void pb_memcpy(void *dst, const void *src, u32 n) {
     u8 *d = (u8 *)dst;
     const u8 *s = (const u8 *)src;
     for (u32 i = 0u; i < n; ++i) d[i] = s[i];
-}
-
-/* XP4 straight-alpha ABGR8888 pixel: byte0=A, byte1=B, byte2=G, byte3=R */
-static inline u32 pb_abgr(u8 r, u8 g, u8 b, u8 a) {
-    return (u32)a | ((u32)b << 8) | ((u32)g << 16) | ((u32)r << 24);
 }
 
 static inline u16 rd_u16_le(const u8 *p) {
@@ -717,50 +716,17 @@ static void osd_draw_corners(u32 *fb, u32 fb_w, u32 fb_h, u32 stride,
     osd_put_rect(fb, fb_w, fb_h, stride, x1 - thick + 1, y1 - arm + 1, x1, y1, color);
 }
 
-/* Compact 5x7 glyphs for micro badges ("A","F","E","Y","M","Z"," ") */
-static u8 glyph_row(char ch, u32 r) {
-    static const u8 kA[7] = {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11};
-    static const u8 kF[7] = {0x1F,0x01,0x01,0x0F,0x01,0x01,0x01};
-    static const u8 kE[7] = {0x1F,0x01,0x01,0x0F,0x01,0x01,0x1F};
-    static const u8 kY[7] = {0x11,0x11,0x0A,0x04,0x04,0x04,0x04};
-    static const u8 kM[7] = {0x11,0x1B,0x15,0x15,0x11,0x11,0x11};
-    static const u8 kZ[7] = {0x1F,0x10,0x08,0x04,0x02,0x01,0x1F};
-    if (r >= 7u) return 0u;
-    switch (ch) {
-        case 'A': return kA[r];
-        case 'F': return kF[r];
-        case 'E': return kE[r];
-        case 'Y': return kY[r];
-        case 'M': return kM[r];
-        case 'Z': return kZ[r];
-        default:  return 0u;
-    }
-}
-
+/* The hook cleans PRO_PB_TAG_ROOM around each frame, which allows for four letters. */
 static void osd_draw_badge(u32 *fb, u32 fb_w, u32 fb_h, u32 stride,
                            i32 x, i32 y, const char *txt, u32 bg, u32 fg) {
-    i32 n = 0;
-    while (txt[n] != '\0' && n < 8) n++;
-    if (n == 0) return;
-    i32 bw = n * 6 + 5;
-    i32 bh = 11;
+    const ProOverlay o = { fb, (int)stride, (int)fb_w, (int)fb_h };
+    const i32 d = pro_text_dot((int)fb_w), bw = pro_text_width(txt, d) + 3 * d, bh = PRO_PB_TAG_H((int)fb_w);
     if (y < 2) y = 2;
     if (y + bh >= (i32)fb_h) y = (i32)fb_h - bh - 2;
     if (x < 2) x = 2;
     if (x + bw >= (i32)fb_w) x = (i32)fb_w - bw - 2;
     osd_put_rect(fb, fb_w, fb_h, stride, x, y, x + bw - 1, y + bh - 1, bg);
-    for (i32 i = 0; i < n; ++i) {
-        for (u32 r = 0u; r < 7u; ++r) {
-            u8 bits = glyph_row(txt[i], r);
-            for (u32 c = 0u; c < 5u; ++c) {
-                if ((bits >> c) & 1u) {
-                    osd_put_rect(fb, fb_w, fb_h, stride,
-                                 x + 3 + i * 6 + (i32)c, y + 2 + (i32)r,
-                                 x + 3 + i * 6 + (i32)c, y + 2 + (i32)r, fg);
-                }
-            }
-        }
-    }
+    (void)pro_overlay_text(&o, x + 3 * d / 2, y + d, txt, d, fg, 0u);
 }
 
 i32 gfx_pro_play_draw_focus_overlay(u32 *osd_abgr,
@@ -773,15 +739,12 @@ i32 gfx_pro_play_draw_focus_overlay(u32 *osd_abgr,
     if (vp->fb_w == 0u || vp->fb_h == 0u || vp->fb_stride < vp->fb_w) return 0;
 
     u32 drawn = 0u;
-    const u32 col_halo    = pb_abgr(10u, 10u, 14u, 215u);
-    const u32 col_af      = vp->af_color_green
-                                ? pb_abgr(40u, 240u, 115u, 245u)
-                                : pb_abgr(255u, 42u, 42u, 245u);
-    const u32 col_face    = pb_abgr(235u, 240u, 248u, 215u);
-    const u32 col_face_hi = pb_abgr(255u, 195u, 45u, 235u);
-    const u32 col_eye_hi  = pb_abgr(45u, 245u, 125u, 245u);
-    const u32 col_eye_sec = pb_abgr(65u, 215u, 255u, 225u);
-    const u32 col_white   = pb_abgr(250u, 252u, 255u, 250u);
+    const u32 col_halo    = UI_C_BACK | 215u;
+    const u32 col_af      = pro_live_tint(UI_C_LOCKED | 245u); /* where focus was */
+    const u32 col_face    = pro_live_tint(UI_C_QUIET | 215u);
+    const u32 col_face_hi = pro_live_tint(UI_C_ACTIVE | 235u);
+    const u32 col_eye_hi  = col_face_hi, col_eye_sec = col_face;
+    const u32 col_white   = pro_live_tint(UI_C_TEXT | 250u);
 
     /* 1. Face & Eye boxes (when mode == PRO_PB_FOCUS_AF_FACE_EYE) */
     if (vp->display_mode == PRO_PB_FOCUS_AF_FACE_EYE && meta->face_count > 0u) {
@@ -810,7 +773,7 @@ i32 gfx_pro_play_draw_focus_overlay(u32 *osd_abgr,
                                  r.x0, r.y0, r.x1, r.y1, arm, 2, c);
                 if (vp->show_badge && bx->selected) {
                     osd_draw_badge(osd_abgr, vp->fb_w, vp->fb_h, vp->fb_stride,
-                                   r.x0, r.y0 - 14, "EYE", col_halo, c);
+                                   r.x0, r.y0 - 3 - PRO_PB_TAG_H((int)vp->fb_w), "EYE", col_halo, c);
                 }
             } else {
                 u32 c = bx->selected ? col_face_hi : col_face;
@@ -861,7 +824,7 @@ i32 gfx_pro_play_draw_focus_overlay(u32 *osd_abgr,
             r.kind = 0u;
             r.selected = 1u;
 
-            /* Outer 1px dark halo + crisp 3px Pro-Style red/green rectangle */
+            /* Dark edge and a 3 px frame */
             osd_draw_frame(osd_abgr, vp->fb_w, vp->fb_h, vp->fb_stride,
                            r.x0 - 1, r.y0 - 1, r.x1 + 1, r.y1 + 1, 5, col_halo);
             osd_draw_frame(osd_abgr, vp->fb_w, vp->fb_h, vp->fb_stride,
@@ -878,7 +841,7 @@ i32 gfx_pro_play_draw_focus_overlay(u32 *osd_abgr,
 
             if (vp->show_badge) {
                 const char *lbl = (meta->focus_mode == 1u) ? "MF"
-                                  : (meta->af_mode == 256u ? "AFZ" : "AF");
+                                  : (meta->af_mode == 256u ? "ZONE" : "AF");
                 osd_draw_badge(osd_abgr, vp->fb_w, vp->fb_h, vp->fb_stride,
                                r.x0, r.y1 + 3, lbl, col_halo, col_white);
             }
@@ -1480,7 +1443,6 @@ void gfx_pro_pb_compute_aspect_viewport(const ProPbFocusMeta *meta,
     out_vp->fb_h           = fb_h;
     out_vp->fb_stride      = (fb_stride >= fb_w) ? fb_stride : fb_w;
     out_vp->display_mode   = display_mode;
-    out_vp->af_color_green = 0u; /* Pro-Style vivid Red focus box */
     out_vp->show_badge     = 1u;
 
     if (fb_w == 0u || fb_h == 0u) return;

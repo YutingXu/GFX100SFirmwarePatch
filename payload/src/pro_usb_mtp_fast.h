@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef GFX100S_PRO_USB_MTP_FAST_H
 #define GFX100S_PRO_USB_MTP_FAST_H
 
@@ -88,10 +89,15 @@ typedef struct ProMtpFastEngine {
     uint8_t           usb_in_flight[2];/* 1 while USB TX active on slot */
     uint8_t           active;          /* 1 while transfer is running */
     uint8_t           complete;        /* 1 when all bytes acknowledged cleanly */
-    uint8_t           pad[2];
+    uint8_t           pumping;         /* Prevent recursive synchronous pumping */
+    uint8_t           repump;
+    uint64_t          sd_ticket[2];    /* Capture at submission for deferred completion */
+    uint64_t          usb_ticket[2];
+    GfxProDwc3Trb     trbs[PRO_MTP_FAST_TRB_BATCH_MAX]; /* Stable until USB acknowledges */
 } ProMtpFastEngine;
 
-/* Reset engine state cleanly. */
+/* One serialized owner per engine. Dispatch IRQ completions to that owner.
+ * Reset/begin only on fresh storage or once is_quiescent reports true. */
 void gfx_pro_mtp_fast_reset(ProMtpFastEngine *eng);
 
 /* Safely tune DWC3 GSBUSCFG0 (INCR4|8|16) + DCFG.NUMP (15).
@@ -140,15 +146,28 @@ void gfx_pro_mtp_fast_on_usb_done(ProMtpFastEngine *eng,
                                   int32_t status,
                                   const ProMtpFastIoOps *ops);
 
-/* Abort an in-flight transfer cleanly (e.g., USB disconnect / host cancel). */
+/* Deferred I/O adapters copy the corresponding ticket from the engine
+ * during submission. A stale completion is ignored even after slot reuse.
+ * Untagged completion helpers require exactly-once, ordered delivery. */
+void gfx_pro_mtp_fast_sd_ack(ProMtpFastEngine *eng, uint32_t slot, uint64_t ticket,
+                              uint32_t bytes_read, int32_t status, const ProMtpFastIoOps *ops);
+void gfx_pro_mtp_fast_usb_ack(ProMtpFastEngine *eng, uint32_t slot, uint64_t ticket,
+                               int32_t status, const ProMtpFastIoOps *ops);
+
+/* Abort stops new submissions. The adapter must still acknowledge its
+ * outstanding transfers after hardware cancellation, before buffer reuse. */
+uint32_t gfx_pro_mtp_fast_is_quiescent(const ProMtpFastEngine *eng);
 void gfx_pro_mtp_fast_abort(ProMtpFastEngine *eng);
 
 /* Returns 1 once the full file + header (+ ZLP if needed) are acknowledged. */
 uint32_t gfx_pro_mtp_fast_is_done(const ProMtpFastEngine *eng);
 
-/* Arm/disarm a verified 64 B-aligned 2x4 MiB or 2x8 MiB ping-pong DMA arena.
- * Until armed, the live 0x021c88a0 hook stays strictly fail-closed at stock
- * 1 MiB (0x00100000) so stock 0x18400000 can never be overrun. */
+/* Stock initialization only. Reconnect USB after changing the menu option. */
+uint32_t gfx_pro_mtp_dcfg_value(uint32_t option);
+void gfx_pro_tramp_mtp_dcfg_init(void);
+
+/* Legacy registration fails until a verified stock PA handoff is available.
+ * Use gfx_pro_mtp_fast_begin with explicit I/O callbacks for independent buffers. */
 uint32_t gfx_pro_mtp_fast_arm_arena(uint64_t buf0_pa,
                                     uint64_t buf1_pa,
                                     uint32_t chunk_bytes);

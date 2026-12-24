@@ -1,12 +1,13 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S Pro v0.1 — Open-Standard Cinema Log Curve Engine & SD /LOG/ Loader
  *
  * Generates real-time 10-bit 1D LUTs, XP4 16x16x16 12-bit hardware 3D LUTs
  * (`0x00880000` / `0xFFF60000` / `0xFFF90000`), XP4 RECC/LV ISP tone-stage
  * structs (`0x029EA134 + 0x44` / `0xFFF68300..84C8`), and matching ITU-T H.265
- * VUI triplets (`*(u8**)0x018C3CF0 + 0x08EB3..0x08EC4`).
+ * VUI triplets (handed to the encoder and the clip header by pro_format_hooks.c).
  *
- * Built-In Clean-Room / Open-Standard Profiles (zero third-party marks):
+ * Built-In Open-Standard Profiles (zero third-party marks):
  *   1. ACEScct (S-2016-001)      (AP1)          VUI (2, 2, 2)
  *   2. HLG BT.2020 (BT.2100)     (BT.2020)      VUI (9, 18, 9)
  *   3. OpenLog-14                (BT.2020)      VUI (9, 2, 9)
@@ -125,6 +126,18 @@ typedef struct {
 } ProIspToneStage16;
 
 /* Query static spec metadata (returns NULL for NONE or out-of-range) */
+static inline ProCinemaLogProfile pro_log_menu_profile(uint32_t menu_val) {
+    switch (menu_val) {
+        case 1u: return PRO_LOG_ACESCCT;
+        case 2u: return PRO_LOG_OPENLOG_14;
+        case 3u: return PRO_LOG_OPENLOG_15;
+        case 4u: return PRO_LOG_HLG_BT2020;
+        case 5u: return PRO_LOG_OPENLOG_12;
+        case 6u: return PRO_LOG_PARAMETRIC;
+        default: return PRO_LOG_NONE;
+    }
+}
+
 const ProCinemaLogSpec *pro_log_get_spec(ProCinemaLogProfile profile);
 
 /* Query matching ITU-T H.265 VUI triplet (returns 0 on NONE/invalid, 1 on OK) */

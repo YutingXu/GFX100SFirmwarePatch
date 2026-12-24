@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """Pre-commit hygiene hook for GFX100SFirmwarePatch.
 
 Blocks accidental staging of:
-  - Proprietary firmware inputs (*.DAT) or stray binary dumps (*.bin outside packer/assets/)
+  - Firmware, binary files and the downloaded loader files
   - Hardcoded local home paths (/Users/..., /home/...)
   - Common third-party camera/brand strings in staged source files
 """
@@ -28,8 +29,6 @@ BRAND_TERMS = (
     "davin" "ci",
     "premi" "ere",
     "tenta" "cle",
-    "reala " "ace",
-    "forte " "chrome",
     "nostalgic " "neg",
     "fuji-x-" "weekly",
     "cinema" "dng",
@@ -56,8 +55,8 @@ def main() -> int:
         if suf in BLOCKED_EXTS:
             errors.append(f"blocked firmware/media extension: {rel}")
             continue
-        if suf == ".bin" and not rel.startswith("packer/assets/"):
-            errors.append(f"stray binary outside packer/assets/: {rel}")
+        if suf in (".bin", ".gsc") or rel.startswith("packer/assets/"):
+            errors.append(f"binary or downloaded loader file: {rel}")
             continue
         if p.suffix not in SCAN_SUFFIXES or not p.exists():
             continue

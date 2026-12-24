@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S 2.13 Native Menu & NVRAM-Safe Hook Engine Public Header
  *
@@ -5,12 +6,9 @@
  * ZERO NEON 0xF2/F3/F4, ZERO D16..D31, ZERO flash/BKUP writes).
  *
  * Exports:
- *   - All 22 extended native MenuTable addresses (13 original + 4 native
- *     Film Simulation `disp_grp=0x451` tables: Settings 0x0153A8C8, MyMenu/Custom
- *     0x0153A8E8, Fn/Quick 0x0150F970, Q-Menu 0x0152A138 + 3 native Subject/Face-Eye
- *     Detection `disp_grp=0x03FA` tables: Settings 0x01533060, MyMenu 0x01533080,
- *     Fn/Quick 0x0150DE68 + 2 main-menu DRIVE twins: 0x014FB668, 0x014FB648).
- *   - `ProMenuId` enum (54 RAM-backed Pro submenus in `0x7D5..0x80A`) + ABI-stable
+ *   - Stock MenuTable addresses and display groups, including the distinct
+ *     still and movie Film Simulation pickers.
+ *   - `ProMenuId` enum (56 RAM-backed Pro submenus in `0x7D5..0x80C`) + ABI-stable
  *     named getters so peer modules (`pro_osd_abgr_hook.c`, `pro_display_touch_60hz.c`,
  *     `pro_playback_fs_accel.c`, capture/LUT hooks) never depend on raw enum indices.
  */
@@ -33,7 +31,7 @@ extern "C" {
 #define FUJI_ROOT_TBL_ID_LIMIT      432u
 #define FUJI_DISP_GRP_LIMIT         2192u  /* 0x890 */
 
-/* 37 Stock MenuTable RAM addresses (verified in target firmware 2.13 RAM) */
+/* Stock MenuTable RAM addresses (verified in target firmware 2.13 RAM) */
 #define FUJI_TBL_DRIVE_ADDR         0x015012C8u  /* tbl=3,   root=3,   kind=13, dgrp=0x608 */
 #define FUJI_TBL_PIXEL_SHIFT_ADDR   0x015012A8u  /* tbl=117, root=3,   kind=13, dgrp=0x60F */
 #define FUJI_TBL_IQ_ADDR            0x0153BA48u  /* tbl=93,  root=93,  kind=0,  dgrp=0x009 */
@@ -52,6 +50,19 @@ extern "C" {
 #define FUJI_TBL_FS_MYMENU_ADDR     0x0153A8E8u  /* tbl=232, root=93,  kind=3,  dgrp=0x451 */
 #define FUJI_TBL_FS_FN_QUICK_ADDR   0x0150F970u  /* tbl=20,  root=20,  kind=3,  dgrp=0x451 */
 #define FUJI_TBL_FS_QMENU_ADDR      0x0152A138u  /* tbl=146, root=4,   kind=2,  dgrp=0x451 */
+/* Movie Film Simulation shares neither stock submenus nor titles with stills.
+ * Settings shares with My Menu. Fn shares with Movie Optimized Control. */
+#define FUJI_TBL_MOV_FS_SETTINGS_ADDR 0x0153A888u  /* tbl=473, root=101, kind=3 */
+#define FUJI_TBL_MOV_FS_MYMENU_ADDR   0x0153A8A8u  /* tbl=312, root=101, kind=3 */
+#define FUJI_TBL_MOV_FS_FN_QUICK_ADDR 0x0150F868u  /* tbl=21,  root=21,  kind=3 */
+#define FUJI_TBL_MOV_FS_OPTIMIZED_ADDR 0x0150F888u /* tbl=219, parent=68, root=21, kind=3 */
+#define FUJI_TBL_MOV_FS_QMENU_ADDR    0x0152A118u  /* tbl=147, root=4,   kind=2 */
+/* Playback RAW CONVERSION -> film list. Its choice lives in one RAM byte that stock refills from each photo. */
+#define FUJI_TBL_TIME_CODE_ADDR     0x0151A420u  /* root=104, kind=0, dgrp=0x009: MOVIE -> TIME CODE SETTING */
+#define FUJI_TBL_USER_SETUP_ADDR    0x017DC984u  /* root=142, kind=8, dgrp=0x009: SET UP -> USER SETTING */
+#define FUJI_TBL_CONV_FILM_ADDR     0x01522C10u  /* tbl=735, root=170, kind=0,  dgrp=0x6A5 */
+#define FUJI_DGRP_CONV_FILM         0x06A5u
+#define FUJI_CONV_FILM              0x01A45D4Du  /* 0 = the standard film; stock also takes any unknown value as 0 */
 /* 3 Native Face/Eye -> Subject Detection MenuTables (disp_grp=0x3FA; 0x01533080 shares with 0x01533060) */
 #define FUJI_TBL_FACE_EYE_ADDR      0x01533060u  /* tbl=392, root=130, kind=8,  dgrp=0x3FA */
 #define FUJI_TBL_FACE_EYE_MYMENU_ADDR 0x01533080u /* tbl=261, root=130, kind=8, dgrp=0x3FA */
@@ -77,7 +88,7 @@ extern "C" {
 /* Native RAW RECORDING & RAW BIT DEPTH tables */
 #define FUJI_TBL_RAW_REC_ADDR       0x015533D8u  /* tbl=565, root=122, kind=4,  dgrp=0x5E5 */
 #define FUJI_TBL_RAW_BIT_ADDR       0x01553230u  /* tbl=566, root=122, kind=4,  dgrp=0x5E6 */
-/* Native BUTTON/DIAL -> TOUCH SCREEN SETTING table (hosts TOUCH IN MENUS, default ON!) */
+/* Native BUTTON/DIAL -> TOUCH SCREEN SETTING table (hosts TOUCH IN MENUS, default OFF) */
 #define FUJI_TBL_TOUCH_SET_ADDR     0x01582A28u  /* tbl=677, root=210, kind=8,  dgrp=0x571 */
 /* Native MOVIE AF/MF parent + Movie FACE/EYE -> Subject Detection (disp_grp=0x3FB; 0x01533040 shares 0x01533020) */
 #define FUJI_TBL_MOV_AFMF_ADDR          0x01517E20u  /* tbl=102, root=102, kind=0, dgrp=0x009 */
@@ -100,6 +111,20 @@ extern "C" {
 #define FUJI_TBL_MOV_FMT_MYMENU_ADDR 0x0154F018u /* tbl=293, root=152, kind=11, dgrp=0x40D (shares pool!) */
 
 /* Stock disp_grp IDs */
+/* Stock F-Log/HLG/RAW RECORDING. First byte: route, 0 is film everywhere. Second byte: HDMI RAW. */
+#define FUJI_LOG_ROUTE_ADDR         0x01C9843Cu
+/* F-Log/HLG/RAW RECORDING (group 0x599): 0 when it records a normal picture, 1 F-Log, 2 HLG.
+ * The byte is 0 film, 1 F-Log, 2 HLG, 3 and 4 F-Log on one of card and HDMI, 5 to 7 the first
+ * three again with RAW on HDMI. Stock sorts it the same way at 0x022AC16C. */
+static inline uint32_t fuji_stock_log(void) {
+#if defined(__arm__)
+    static const uint8_t k_kind[8] = { 0u, 1u, 2u, 1u, 1u, 0u, 1u, 2u };
+    uint8_t route = *(const volatile uint8_t *)(uintptr_t)FUJI_LOG_ROUTE_ADDR;
+    return route < 8u ? k_kind[route] : 0u;
+#else
+    return 0u;
+#endif
+}
 #define FUJI_DGRP_MENUCOM_ITEM      0x0009u
 #define FUJI_DGRP_SMOOTH_SKIN       0x00FFu
 #define FUJI_DGRP_POWER             0x012Du
@@ -110,11 +135,16 @@ extern "C" {
 #define FUJI_DGRP_MOV_EYE_PRIO      0x03FFu
 #define FUJI_DGRP_MOVIE_PIXEL       0x0406u
 #define FUJI_DGRP_MOVIE_FPS         0x0408u
+#define FUJI_DGRP_MOVIE_PLAY_FPS    0x0409u  /* its twin, no list of its own */
 #define FUJI_DGRP_MOVIE_BITRATE     0x040Bu
 #define FUJI_DGRP_MOVIE_FMT         0x040Du
 #define FUJI_DGRP_FILM_SIM          0x0451u
+#define FUJI_ITEM_FILM_SIM          0x0024u  /* its row in the I.Q. menu, dgrp=0x009 */
 #define FUJI_DGRP_FILM_SIM_ACROS    0x0452u
 #define FUJI_DGRP_FILM_SIM_MONO     0x0453u
+#define FUJI_DGRP_MOV_FILM_SIM       0x0454u
+#define FUJI_DGRP_MOV_FILM_SIM_ACROS 0x0456u
+#define FUJI_DGRP_MOV_FILM_SIM_MONO  0x0457u
 #define FUJI_DGRP_DRANGE            0x0469u
 #define FUJI_DGRP_DRP               0x0473u
 #define FUJI_DGRP_MF_ASSIST         0x055Au
@@ -140,16 +170,17 @@ extern "C" {
 #define FUJI_MOV_BR_STOCK_VAL_MAX   0x0003u  /* Stock MOVIE BITRATE: 0=400M,1=200M,2=100M,3=50M */
 #define FUJI_MOV_FMT_STOCK_VAL_MAX  0x0003u  /* Stock FILE FORMAT: 0,1,3 */
 
-/* Custom NVRAM-safe disp_grp range: 55 IDs in 0x7D5..0x80B (< 2192, > 0x7D1) */
+/* Custom NVRAM-safe disp_grp range: 56 IDs in 0x7D5..0x80C (< 2192, > 0x7D1) */
 #define PRO_DGRP_BASE               0x07D5u
-#define PRO_DGRP_COUNT              55u
-#define PRO_DGRP_LAST               (PRO_DGRP_BASE + PRO_DGRP_COUNT - 1u) /* 0x80B */
+#define PRO_DGRP_COUNT              56u
+#define PRO_VALUE_COUNT             55u      /* COLOUR PIPELINE, the last row, has no byte in values[] */
+#define PRO_DGRP_LAST               (PRO_DGRP_BASE + PRO_DGRP_COUNT - 1u) /* 0x80C */
 
 /* Custom item_val ranges (strictly disjoint from all stock item_vals) */
 #define PRO_ITEM_VAL_BASE           0x0300u  /* Under dgrp=0x009 (stock max = 0x1F8) */
 #define PRO_ITEM_VAL_LAST           (PRO_ITEM_VAL_BASE + PRO_DGRP_COUNT - 1u)
 #define PRO_DRV_VAL_BASE            0x0020u  /* Under dgrp=0x608 (stock max = 0x00E) */
-#define PRO_DRV_VAL_COUNT           2u       /* LIVE ND (0x20), LIVE GND (0x21) */
+#define PRO_DRV_VAL_COUNT           1u       /* LIVE ND */
 #define PRO_DRV_VAL_LAST            (PRO_DRV_VAL_BASE + PRO_DRV_VAL_COUNT - 1u)
 #define PRO_PS_VAL_BASE             5u       /* Under dgrp=0x60F (stock = 0..4, +2 Pro = 7 <= 7!) */
 #define PRO_PS_VAL_COUNT            2u
@@ -169,10 +200,10 @@ extern "C" {
 #define PRO_SKIN_VAL_BASE           0x0020u  /* Under dgrp=0x0FF: 0x20=AI SKIN PRO */
 #define PRO_SKIN_VAL_COUNT          1u
 #define PRO_SKIN_VAL_LAST           (PRO_SKIN_VAL_BASE + PRO_SKIN_VAL_COUNT - 1u)
-#define PRO_RAW_REC_VAL_BASE        0x0020u  /* Under dgrp=0x5E5: 0x20=COMPACT 45MB, 0x21=12B FAST */
+#define PRO_RAW_REC_VAL_BASE        0x0020u  /* Under dgrp=0x5E5: 0x20=COMPACT 45MB, 0x21=FAST 56MB */
 #define PRO_RAW_REC_VAL_COUNT       2u
 #define PRO_RAW_REC_VAL_LAST        (PRO_RAW_REC_VAL_BASE + PRO_RAW_REC_VAL_COUNT - 1u)
-#define PRO_RAW_BIT_VAL_BASE        0x0020u  /* Under dgrp=0x5E6: 0x20=16-BIT(DGO), 0x21=12B FAST, 0x22=COMPACT */
+#define PRO_RAW_BIT_VAL_BASE        0x0020u  /* Reserved legacy IDs. RAW BIT DEPTH stays stock. */
 #define PRO_RAW_BIT_VAL_COUNT       3u
 #define PRO_RAW_BIT_VAL_LAST        (PRO_RAW_BIT_VAL_BASE + PRO_RAW_BIT_VAL_COUNT - 1u)
 #define PRO_TOUCH_SET_VAL           0x0020u  /* Under dgrp=0x571: TOUCH IN MENUS */
@@ -188,26 +219,29 @@ extern "C" {
 #define PRO_MOV_FMT_VAL_BASE        0x0020u  /* Under dgrp=0x40D: 0x20=MJPEG 4:2:2, 0x21=12b RAW DNG */
 #define PRO_MOV_FMT_VAL_COUNT       2u
 #define PRO_MOV_FMT_VAL_LAST        (PRO_MOV_FMT_VAL_BASE + PRO_MOV_FMT_VAL_COUNT - 1u)
-#define PRO_MFA_VAL_BASE            0x0020u  /* Under dgrp=0x55A/0x55B: 0x20=ALL LENS, 0x21=EYE ONLY, 0x22=PDAF METER */
+#define PRO_MFA_VAL_BASE            0x0020u  /* Under dgrp=0x55A/0x55B: 0x20=ALL LENS, 0x21=EYE ONLY, 0x22=AF STATUS */
 #define PRO_MFA_VAL_COUNT           3u
 #define PRO_MFA_VAL_LAST            (PRO_MFA_VAL_BASE + PRO_MFA_VAL_COUNT - 1u)
-#define PRO_FSIM_VAL_BASE           0x0020u  /* Under dgrp=0x451 (stock max = 0x017) */
-#define PRO_FSIM_VAL_COUNT          4u       /* OPEN REAL, CHROMA PRO, WARM NEG+, USER .CUBE LUT */
+#define PRO_FSIM_VAL_BASE           0x0020u  /* Under dgrp=0x451/0x454 (stock max = 0x017) */
+#define PRO_FSIM_VAL_COUNT          6u       /* REALA ACE, FORTE CHROME, WARM NEG+, optional USER .CUBE, NATURAL, NATURAL REPRO */
 #define PRO_FSIM_VAL_LAST           (PRO_FSIM_VAL_BASE + PRO_FSIM_VAL_COUNT - 1u)
 
-/* Pro Film Simulation item_val codes (under native dgrp=0x451) */
+/* Pro Film Simulation item_val codes (native groups 0x451 and 0x454) */
 #define PRO_FSIM_VAL_REALA_ACE      (PRO_FSIM_VAL_BASE + 0u) /* 0x20 */
 #define PRO_FSIM_VAL_FORTE_CHROME   (PRO_FSIM_VAL_BASE + 1u) /* 0x21 */
 #define PRO_FSIM_VAL_NOSTALGIC_PLUS (PRO_FSIM_VAL_BASE + 2u) /* 0x22 */
 #define PRO_FSIM_VAL_USER_CUBE_LUT  (PRO_FSIM_VAL_BASE + 3u) /* 0x23 */
+#define PRO_FSIM_VAL_NATURAL        (PRO_FSIM_VAL_BASE + 4u) /* 0x24, still only */
+#define PRO_FSIM_VAL_NATURAL_REPRO  (PRO_FSIM_VAL_BASE + 5u) /* 0x25, still only */
 
 /* Pro Subject Detection item_val codes (under native FACE/EYE dgrp=0x03FA).
  * item_val - 0x20 maps 1:1 to gfx_pro_native_menus_get_ai_subject_af() (1..5),
  * matching pro_osd_abgr_hook.c kAiLabels[]: 1=AUTO, 2=HUMAN+EYE, 3=BIRD, 4=ANIMAL, 5=VEHICLE. */
 #define PRO_SUBJ_VAL_BASE           0x0021u  /* 0x21..0x25 -> ai_subject_af 1..5 */
-#define PRO_SUBJ_VAL_COUNT          5u       /* HUMAN+EYE, ANIMAL, BIRD, VEHICLE, AUTO AI */
+#define PRO_SUBJ_VAL_COUNT          5u       /* saved modes 1..5. Mode 1 was AUTO and reads as OFF */
+#define PRO_SUBJ_ROWS               4u       /* rows shown: HUMAN+EYE, ANIMAL, BIRD, VEHICLE */
 #define PRO_SUBJ_VAL_LAST           (PRO_SUBJ_VAL_BASE + PRO_SUBJ_VAL_COUNT - 1u) /* 0x25 */
-#define PRO_SUBJ_VAL_AUTO_AI        (PRO_SUBJ_VAL_BASE + 0u) /* 0x21 -> mode 1 (AUTO 80CLS) */
+#define PRO_SUBJ_VAL_AUTO_AI        (PRO_SUBJ_VAL_BASE + 0u) /* 0x21 -> mode 1, no longer offered */
 #define PRO_SUBJ_VAL_HUMAN_EYE      (PRO_SUBJ_VAL_BASE + 1u) /* 0x22 -> mode 2 (HUMAN+EYE) */
 #define PRO_SUBJ_VAL_BIRD           (PRO_SUBJ_VAL_BASE + 2u) /* 0x23 -> mode 3 (BIRD) */
 #define PRO_SUBJ_VAL_ANIMAL         (PRO_SUBJ_VAL_BASE + 3u) /* 0x24 -> mode 4 (ANIMAL) */
@@ -242,25 +276,25 @@ typedef struct FujiMenuTable {
 } FujiMenuTable;
 
 /* =========================================================================
- * Pro Native Menu Indices (0..53 -> disp_grp 0x7D5..0x80A across 22 Tables)
+ * Pro Native Menu Indices (0..55 -> disp_grp 0x7D5..0x80C)
  * ========================================================================= */
 
 typedef enum {
-    /* 1. DRIVE (tbl=3, 0x015012C8) — 2 Pro modes (0x7D5..0x7D6) */
+    /* 1. DRIVE (tbl=3, 0x015012C8) — see also SW DGO at 0x7DE */
     PRO_MENU_LIVE_ND          = 0,  /* 0x7D5 */
     PRO_MENU_LIVE_GND         = 1,  /* 0x7D6 */
 
     /* 2. I.Q. (tbl=93, 0x0153BA48) — 9 streamlined Pro submenus (0x7D7..0x7DF)
      *    (JPEG ULTRA + ULTRA HDR/HIF consolidated into PRO JPEG / HDR;
      *     FILM SIM PRO folded natively into FILM SIMULATION 0x451!) */
-    PRO_MENU_PRO_JPEG_HDR     = 2,  /* 0x7D7: STOCK/ULTRA Q98/MAX Q99/ULTRA HDR/HLG HIF 10B/Q99+HDR+HIF */
+    PRO_MENU_PRO_JPEG_HDR     = 2,  /* 0x7D7: STOCK/ULTRA Q98/MAX Q99/ULTRA HDR/HLG HIF 10B/PQ HIF 10B */
     PRO_MENU_FAST_COMPACT_RAW = 3,  /* 0x7D8 */
     PRO_MENU_CUSTOM_3D_LUT    = 4,  /* 0x7D9 */
     PRO_MENU_CUSTOM_RECIPES   = 5,  /* 0x7DA */
     PRO_MENU_DR800_EXTENDED   = 6,  /* 0x7DB */
     PRO_MENU_AREA_OPTIMAL_DR  = 7,  /* 0x7DC */
     PRO_MENU_ASYNC_CLARITY    = 8,  /* 0x7DD */
-    PRO_MENU_HIGH_ISO_AI_NR   = 9,  /* 0x7DE: OFF / 4F AI NR / SW DGO HDR */
+    PRO_MENU_DRIVE_SW_DGO     = 9,  /* 0x7DE: HDR MERGE */
     PRO_MENU_SMOOTH_SKIN_PRO  = 10, /* 0x7DF */
 
     /* 3. AF/MF (tbl=94, 0x01537B58) — 3 Pro submenus (0x7E0..0x7E2)
@@ -271,11 +305,11 @@ typedef enum {
     PRO_MENU_SNAP_FOCUS       = 13, /* 0x7E2 */
 
     /* 4. SHOOTING (tbl=95, 0x015537B8) — 9 Pro submenus (0x7E3..0x7EB) */
-    PRO_MENU_DUAL_GAIN_SW_DGO = 14, /* 0x7E3: AUTO / LCG BASE / HCG LOW-NOISE / SW DGO HDR */
+    PRO_MENU_DUAL_GAIN_ISO    = 14, /* 0x7E3: AUTO / LCG BASE / HCG LOW-NOISE */
     PRO_MENU_EXT_SHUTTER      = 15, /* 0x7E4 */
     PRO_MENU_BULB_TIMER       = 16, /* 0x7E5 */
     PRO_MENU_ES_FAST_PRESHOT  = 17, /* 0x7E6 */
-    PRO_MENU_PS_BKT_COMBO     = 18, /* 0x7E7 */
+    PRO_MENU_PIXEL_SHIFT_SETTLE     = 18, /* 0x7E7 */
     PRO_MENU_FOCUS_STACK      = 19, /* 0x7E8 */
     PRO_MENU_STAR_TRAILS      = 20, /* 0x7E9 */
     PRO_MENU_IBIS_HORIZON     = 21, /* 0x7EA */
@@ -298,8 +332,8 @@ typedef enum {
 
     /* 8. PLAY BACK MENU (tbl=108, 0x01526030) — 3 Pro submenus (0x7F5..0x7F7) */
     PRO_MENU_PB_FOCUS_POINT   = 32, /* 0x7F5 */
-    PRO_MENU_PB_FAST_CACHE    = 33, /* 0x7F6 */
-    PRO_MENU_FAST_RAW_PREV    = 34, /* 0x7F7 */
+    PRO_MENU_TIMECODE         = 33, /* 0x7F6 */
+    PRO_MENU_HDR_HEIF         = 34, /* 0x7F7 */
 
     /* 9. SCREEN SET-UP (tbl=425, 0x017DFA9C) — 11 Pro submenus (0x7F8..0x802) */
     PRO_MENU_GLASS_EFFECT     = 35, /* 0x7F8 */
@@ -320,21 +354,26 @@ typedef enum {
 
     /* 11. CONNECTION SETTING (tbl=429, 0x017DCFAC) — 2 Pro submenus (0x805..0x806) */
     PRO_MENU_WIFI_3X_TURBO    = 48, /* 0x805 */
+    PRO_MENU_USB_DIAG         = 48, /* 0x805 in the USB diagnostics build */
     PRO_MENU_USBC_TETHER_UVC  = 49, /* 0x806 */
 
     /* 12. POWER MANAGEMENT (tbl=427, 0x017DF20C) — 4 Pro submenus (0x807..0x80A) */
     PRO_MENU_SYSTEM_TURBO     = 50, /* 0x807 */
-    PRO_MENU_FAST_WAKE_CACHE  = 51, /* 0x808 */
+    PRO_MENU_FAST_RAW_PREV    = 51, /* 0x808 */
     PRO_MENU_SAFE_PWR_CLEAN   = 52, /* 0x809 */
     PRO_MENU_RUNTIME_GUARD    = 53, /* 0x80A */
     PRO_MENU_SOFT_SLEEP       = 54, /* 0x80B: DRAM-preserving Soft-Sleep (default ON) */
 
-    PRO_MENU_COUNT            = 55
+    /* I.Q. (tbl=93), listed under FILM SIMULATION. Its value is pro_film_sim_mode. */
+    PRO_MENU_COLOUR_PIPELINE  = 55, /* 0x80C */
+
+    PRO_MENU_COUNT            = 56
 } ProMenuId;
 
 /* Back-compat aliases */
 #define PRO_MENU_JPEG_ULTRA     PRO_MENU_PRO_JPEG_HDR
-#define PRO_MENU_DUAL_GAIN_ISO  PRO_MENU_DUAL_GAIN_SW_DGO
+/* The row of the group es_short. FLASH / ES has no row and was never saved. */
+#define PRO_MENU_ES_SHORT       PRO_MENU_PRO_FLASH_ES
 
 /* =========================================================================
  * RAM-Resident Pro Menu State (ZERO BKUP / NVRAM Flash Writes!)
@@ -347,16 +386,16 @@ typedef struct {
     uint32_t installed;
     uint32_t commit_count;
     uint32_t dirty_mask[2];                 /* 64-bit bitmask (2x u32 = zero libatomic!) */
-    uint8_t  values[PRO_DGRP_COUNT];        /* RAM-only option values [0..54] (55 bytes) */
-    uint8_t  pro_drive_mode;                /* 0 = stock, or 0x0E (Pro PS) / 0x20..0x23 */
+    uint8_t  values[PRO_VALUE_COUNT];       /* RAM-only option values [0..54] (55 bytes) */
+    uint8_t  pro_drive_mode;                /* unused: pro_menu_drive.inc asks the capture engine */
     uint8_t  pro_ps_mode;                   /* 0 = stock, or 5..6 */
-    uint8_t  pro_film_sim_mode;             /* 0 = stock, or 0x20..0x23 (native 0x451) */
+    uint8_t  pro_film_sim_mode;             /* Shared XP4 stage. 0 = stock, or 0x20..0x25 (0x24/0x25 still only) */
     uint8_t  pro_subject_af;                /* 0 = stock Face/Eye, or 1..5 (native 0x3FA) */
     uint8_t  pro_dr_mode;                   /* 0 = stock DR, or 0x20..0x21 (native 0x469) */
     uint8_t  pro_drp_mode;                  /* 0 = stock DRP, or 0x20..0x21 (native 0x473) */
     uint8_t  pro_skin_mode;                 /* 0 = stock Skin, or 0x20 (native 0x0FF) */
     uint8_t  pro_raw_rec_mode;              /* 0 = stock RAW rec, or 0x20..0x21 (native 0x5E5) */
-    uint8_t  pro_raw_bit_mode;              /* 0 = stock RAW bit, or 0x20 (native 0x5E6) */
+    uint8_t  pro_raw_bit_mode;              /* Reserved for layout compatibility */
 } ProNativeMenuState;                       /* 20 + 55 + 9 = 84 bytes (4-byte aligned!) */
 
 typedef struct {
@@ -380,6 +419,7 @@ uint32_t gfx_pro_native_menus_get_mf_green(void);
 uint32_t gfx_pro_native_menus_get_glass(void);
 uint32_t gfx_pro_native_menus_get_starlight(void);
 uint32_t gfx_pro_native_menus_get_lcd_refresh(void);
+uint32_t gfx_pro_native_menus_peek_lcd_refresh(void);
 uint32_t gfx_pro_native_menus_get_display_profile(void);
 uint32_t gfx_pro_native_menus_get_toplcd_hud(void);
 uint32_t gfx_pro_native_menus_get_telem_level(void);
@@ -388,6 +428,8 @@ uint32_t gfx_pro_native_menus_get_pb_focus_point(void);
 uint32_t gfx_pro_native_menus_get_ai_subject_af(void);
 uint32_t gfx_pro_native_menus_get_dual_gain(void);
 uint32_t gfx_pro_native_menus_get_sw_dgo(void);
+const char *gfx_pro_native_menus_row_label(uint32_t menu_id); /* the name on the menu row, 0 if unknown */
+const char *gfx_pro_native_menus_option_label(uint32_t menu_id, uint32_t value, uint32_t popup); /* a choice, as in the row or in the popup */
 uint32_t gfx_pro_native_menus_get_jpeg_hdr(void);
 uint32_t gfx_pro_native_menus_get_film_sim_pro(void);
 uint32_t gfx_pro_native_menus_get_soft_sleep(void);
@@ -405,6 +447,8 @@ uint32_t gfx_pro_hook_menu_commit(uint16_t disp_grp, uint32_t item_val);
 void gfx_pro_tramp_menu_pred(void);
 void gfx_pro_tramp_menu_get(void);
 void gfx_pro_tramp_menu_gate(void);
+void gfx_pro_menu_closing(uint32_t back);   /* call @ 0x0215BD04 (exp 0xEBC05F00) */
+void gfx_pro_menu_q_back(void);            /* call @ 0x0215BD44 (exp 0xEBFFE061) */
 void gfx_pro_tramp_menu_commit(void);
 uint32_t gfx_pro_wrap_pwr_conn_rt1(void);
 uint32_t gfx_pro_wrap_pwr_ok_alt(void);

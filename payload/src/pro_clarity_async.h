@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef GFX100S_PRO_CLARITY_ASYNC_H
 #define GFX100S_PRO_CLARITY_ASYNC_H
 
@@ -29,7 +30,6 @@ extern "C" {
  *
  *   Post-Clarity 1:1 L-size Resize stage (op 26 in LIST_DLM_RAW_CLARITY id=40):
  *     recbfResizeToRecordSizeYC          0x022f7bb0
- *     resize_needed predicate            0x022f3db8 -> 0x022f3c80
  *
  *   "Storing..." Lockout Gates (all check *(int8_t*)(ctx + 0x5e6a) != 0):
  *     Early UI/LV unlock check           0x022c39a4 (Clarity check @ 0x022c3a40)
@@ -58,7 +58,6 @@ extern "C" {
 #define PRO_CLARITY_MIX_DESC_ADDR         0x02A2FE90u
 #define PRO_CLARITY_MIX_DESC_BYTES        176u
 
-#define PRO_CLARITY_HOOK_RESIZE_NEEDED    0x022F3DB8u
 #define PRO_CLARITY_HOOK_EARLY_UNLOCK     0x022C3A40u
 #define PRO_CLARITY_HOOK_CAPTURE_MODE     0x022DC6A4u
 #define PRO_CLARITY_HOOK_MEM_JUDGE        0x022DD164u
@@ -66,17 +65,13 @@ extern "C" {
 #define PRO_CLARITY_MENU_ID               8u          /* PRO_MENU_ASYNC_CLARITY */
 
 /* Verified stock helpers called by live resize/mem_judge hooks */
-#define PRO_CLARITY_FN_RESIZE_NEEDED_CORE 0x022F3C80u
 #define PRO_CLARITY_FN_POOL_UNUSED_BYTES  0x0229347Cu
 #define PRO_CLARITY_FN_RECORD_W_PX        0x012DAED4u
 #define PRO_CLARITY_FN_RECORD_H_PX        0x012DB044u
 
-/* ---- Verified Disjoint Upper-SDRAM Partition (Strict Safety Bounds) ----
- *   0x1_0000_0000 .. 0x1_3000_0000 (768 MiB): Playback + FS FAT/Dir cache (UNTOUCHED!)
- *   0x1_3000_0000 .. 0x1_6000_0000 (768 MiB): Pre-Shot ES / Async Clarity (mutually exclusive!)
- *   0x1_6000_0000 .. 0x1_6B00_0000 (176 MiB): Guard gap below stock still/movie SDRAM
- *   0x1_6B00_0000+                          : Stock 2.13 still/movie/JPEG pools (UNTOUCHED!)
- */
+/* ---- Numbers for the planner and its tests only ----
+ * These ranges are NOT free. Stock still pool mode 0 owns frames in 0x1_0000_0000 .. 0x1_7084_2C00.
+ * Do not map or write them. Borrow from the stock still pool instead, and fall back when it refuses. */
 #define PRO_CLARITY_PB_FS_LIMIT           0x130000000ULL
 #define PRO_CLARITY_UPPER_BASE            0x130000000ULL
 #define PRO_CLARITY_UPPER_LIMIT           0x160000000ULL
@@ -109,7 +104,7 @@ extern "C" {
 #define PRO_CLARITY_SLOT_IDLE             0u
 #define PRO_CLARITY_SLOT_RESERVED         1u
 #define PRO_CLARITY_SLOT_RUNNING          2u
-#define PRO_CLARITY_SLOT_DONE             3u
+#define PRO_CLARITY_SLOT_CLAIMING         3u /* private while layout is published */
 
 /* Capture completion modes for 0x02325728 */
 #define PRO_CLARITY_CAP_MODE_ASYNC_READY  1u /* Normal immediate S2/UI unlock (<150 ms) */
@@ -122,6 +117,8 @@ extern "C" {
 #define PRO_CLARITY_ERR_RANGE            -3
 #define PRO_CLARITY_ERR_BUSY             -4
 #define PRO_CLARITY_ERR_CONFLICT         -5
+#define PRO_CLARITY_ERR_COPY             -6
+#define PRO_CLARITY_ERR_QUEUE            -7
 
 /* ---- Data Structures ---- */
 
@@ -169,10 +166,10 @@ typedef struct ProClaritySlotLayout {
 } ProClaritySlotLayout;
 
 typedef struct ProClarityAsyncSlot {
-    volatile uint32_t state;      /* PRO_CLARITY_SLOT_* */
-    uint32_t          frame_id;
+    volatile uint64_t owner;      /* Atomic frame_id (high) and state (low) */
     int32_t           clarity_val; /* -5..+5 */
     ProClaritySlotLayout layout;
+    ProClarityYcDesc input;      /* Independent image, valid through worker release */
 } ProClarityAsyncSlot;
 
 typedef struct ProClarityAsyncState {
@@ -285,11 +282,27 @@ int32_t pro_clarity_acquire_slot(
     ProClaritySlotLayout *out_layout
 );
 
-/* Transitions RESERVED -> RUNNING when background LIST_ALL_CLARITY (id=6) begins. */
-int32_t pro_clarity_mark_slot_running(ProClarityAsyncState *st, uint32_t slot_idx);
+/* Caller-supplied transfer and worker. copy must return only after DMA
+ * completion and cache synchronization. submit returns zero after accepting
+ * the job and must never retain a rejected slot. The worker must call
+ * mark_slot_running before use, then release_slot after its last access. */
+typedef struct {
+    int32_t (*copy)(uint64_t dst_pa, uint64_t src_pa, uint32_t bytes, void *ctx);
+    int32_t (*submit)(ProClarityAsyncState *st, uint32_t slot, uint32_t frame_id, void *ctx);
+    void *ctx;
+} ProClarityWorkerOps;
+
+/* Stages one validated YUV422 frame in an isolated slot. Returns the slot
+ * index on acceptance, a negative error for synchronous fallback. */
+int32_t pro_clarity_enqueue(ProClarityAsyncState *st, uint32_t frame_id, int32_t clarity_val,
+                            const ProClarityYcDesc *src, const ProClarityWorkerOps *ops);
+
+/* The producer must supply a unique frame_id while callbacks may still arrive.
+ * Both start and release compare it with the reservation in the same CAS. */
+int32_t pro_clarity_mark_slot_running(ProClarityAsyncState *st, uint32_t slot_idx, uint32_t frame_id);
 
 /* Releases a completed/aborted Clarity slot back to IDLE so the next shot can use it. */
-int32_t pro_clarity_release_slot(ProClarityAsyncState *st, uint32_t slot_idx);
+int32_t pro_clarity_release_slot(ProClarityAsyncState *st, uint32_t slot_idx, uint32_t frame_id);
 
 /* Counts currently IDLE slots (0 if disabled or Pre-Shot ES active). */
 uint32_t pro_clarity_free_slots(const ProClarityAsyncState *st);
@@ -304,21 +317,23 @@ uint32_t pro_clarity_hook_mem_judge(
 );
 
 /* Hook for 0x022c3a40 (0x022c39a4 early UI/live-view unlock check):
- * Returns 1 to allow immediate <150 ms UI/S2 unlock when async Clarity can accept the frame,
- * or 0 (stock blocking) when falling back to synchronous mode. */
+ * The caller must establish capture ownership first. Idle capacity and
+ * an unsubmitted reservation do not authorize an early release. */
 uint32_t pro_clarity_hook_early_unlock(
     const ProClarityAsyncState *st,
     int32_t clarity_val,
-    uint32_t clarity_bypassed
+    uint32_t clarity_bypassed,
+    uint32_t frame_id
 );
 
 /* Hook for 0x022dc6a4 (0x022dc62c capture completion dispatch -> 0x02325728):
- * Returns PRO_CLARITY_CAP_MODE_ASYNC_READY (1) when async Clarity is armed,
+ * Returns PRO_CLARITY_CAP_MODE_ASYNC_READY (1) for a dispatched job,
  * else PRO_CLARITY_CAP_MODE_SYNC_STORING (2) for safe stock fallback. */
 uint32_t pro_clarity_hook_capture_mode(
     ProClarityAsyncState *st,
     int32_t clarity_val,
-    uint32_t clarity_bypassed
+    uint32_t clarity_bypassed,
+    uint32_t frame_id
 );
 
 /* ---- Live Runtime State, C Entrypoints & ARMv7-A VFPv4-D16 Trampolines ---- */
@@ -326,14 +341,47 @@ uint32_t pro_clarity_hook_capture_mode(
 /* Slot-local .bss state (0-byte shift to .pro_shared_state; fail-closed until armed). */
 extern ProClarityAsyncState g_pro_clarity_state;
 
-uint32_t gfx_pro_clarity_hook_resize_needed(void *ctx, ProClarityYcDesc *yc, uint32_t op_kind);
-uint32_t gfx_pro_clarity_hook_mem_judge(void);
+/* Who has the mixer, and what happened to it. Read over USB: fields stay in this order. */
+typedef struct {
+    volatile uint32_t owner;    /* 0 nobody. Bits 0-1: 1 a photo's job, 2 Live View, 3 Live View closing its job. Above: turn */
+    uint32_t photo_return;
+    uint32_t refused;           /* photos after which AHEAD did not start, because Live View uses the mixer */
+    uint32_t refused_photo;
+    uint32_t photo_waits, live_waits;
+    volatile uint32_t photo_gave_up;    /* photo jobs that stopped waiting because one turn lasted 10 s. AHEAD then stays out */
+    uint32_t live_skipped;      /* frames of Live View left unmixed */
+    uint32_t live_gave_up;
+    uint32_t live_mode;         /* its present job: 0 as in stock, 1 with the lock, 2 left out */
+    uint32_t live_jobs;
+    uint32_t live_longest;      /* longest wait of Live View, in steps of 10 ms */
+    volatile uint32_t live_waiting;
+    volatile uint32_t on;       /* the last job asked for the lock */
+    volatile uint32_t after;    /* photo number + 1: AHEAD lets the next one start while this one is worked on */
+    uint32_t early_photos, early_last;  /* photos that did start early, and the last one, number + 1 */
+    uint32_t stock_met;         /* jobs without the lock that found the mixer in use */
+    volatile uint32_t early[4]; /* one bit per photo number: started early */
+    uint32_t turns;             /* number of the last turn */
+    volatile uint32_t gave_up_on;   /* the turn a photo gave up on */
+    volatile uint32_t jobs_failed;  /* photo jobs left out, or ended by stock with its error. The photo is saved with an unfinished picture */
+} ProClarityMix;
+extern ProClarityMix g_pro_clarity_mix;
+
+uint32_t gfx_pro_clarity_hook_mem_judge(uint32_t stock, uint32_t photo);
+uint32_t gfx_pro_clarity_next_shot(const uint32_t *done, uint32_t action, const uint8_t *frame, uint32_t photo);
 int32_t  gfx_pro_clarity_early_unlock_eval(int32_t clarity_val);
 int32_t  gfx_pro_clarity_capture_mode_eval(int32_t clarity_val);
 
 #if defined(__arm__)
-void gfx_pro_tramp_clarity_resize_needed(void); /* aapcs_sym_order @ 0x022F3DB8 (exp 0xE92D4800) */
 void gfx_pro_tramp_clarity_mem_judge(void);     /* aapcs_sym_order @ 0x022DD164 (exp 0xE92D4830) */
+void gfx_pro_tramp_clarity_next_shot(void);     /* call @ 0x022EBC30 (exp 0xEB0099BE) */
+void gfx_pro_tramp_clarity_play_ready(void);    /* entry @ 0x022ECF94 (exp 0xE92D4830) */
+void gfx_pro_tramp_clarity_mix_photo(void);     /* entry @ 0x022B9034 (exp 0xE92D49F0) */
+void gfx_pro_tramp_clarity_mix_live(void);      /* entry @ 0x0238CD98 (exp 0xE92D48F0) */
+void gfx_pro_tramp_clarity_mix_live_end(void);  /* entry @ 0x0238D154 (exp 0xE92D4800) */
+void gfx_pro_tramp_clarity_photo_joins(void);   /* entry @ 0x022E0034 (exp 0xE92D4800) */
+uint32_t gfx_pro_clarity_leave_shooting(uint32_t row); /* call @ 0x02227360 (exp 0xEB019225) */
+/* Not hooked. The first only concerns the review image. The second picks the RAW stage list, so
+ * answering "no Clarity" there would drop Clarity from the photo. */
 void gfx_pro_tramp_clarity_early_unlock(void);  /* zclob_sym_order @ 0x022C3A40 (exp 0xE1D536DA) */
 void gfx_pro_tramp_clarity_capture_mode(void);  /* zclob_sym_order @ 0x022DC6A4 (exp 0xE1D536DA) */
 #endif

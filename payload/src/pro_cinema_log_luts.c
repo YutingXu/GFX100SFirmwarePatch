@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S Pro v0.1 — Open-Standard Cinema Log Curve Engine & SD /LOG/ Loader
  *
@@ -122,7 +123,7 @@ uint32_t pro_log_crc32(const uint8_t *data, uint32_t len) {
 }
 
 /* ============================================================================
- * 2. Clean-Room Open-Standard Built-In Log Specifications & D65 CCMs (Q10)
+ * 2. Open-Standard Built-In Log Specifications & D65 CCMs (Q10)
  *    All CCM row sums == 1024 exact (zero neutral white-point shift!).
  * ========================================================================== */
 
@@ -139,19 +140,19 @@ static const ProCinemaLogSpec k_log_specs[PRO_LOG_COUNT] = {
     { "HLG BT.2020", 9u, 18u, 9u, 0u, 1.0f, 688u, 0u,
       { 1024, 0, 0,  0, 1024, 0,  0, 0, 1024 } },
 
-    /* 3: OpenLog-14 (14-stop C1-smooth BT.2020 log) — VUI (9, 2, 9) */
+    /* 3: OpenLog-14 (C1-smooth BT.2020 log) — VUI (9, 2, 9) */
     { "OpenLog-14", 9u, 2u, 9u, 0u, 16.0f, 405u, 113u,
       { 1024, 0, 0,  0, 1024, 0,  0, 0, 1024 } },
 
-    /* 4: OpenLog-15 (15-stop C1-smooth wide-DR log) — VUI (2, 2, 2) */
+    /* 4: OpenLog-15 (C1-smooth wide-DR log) — VUI (2, 2, 2) */
     { "OpenLog-15", 2u, 2u, 2u, 0u, 32.0f, 353u, 29u,
       { 972, 46, 6,  24, 962, 38,  8, 16, 1000 } },
 
-    /* 5: OpenLog-12 (Rec709-Knee, C1-smooth 12-stop log) — VUI (1, 2, 1) */
+    /* 5: OpenLog-12 (Rec709-Knee, C1-smooth log) — VUI (1, 2, 1) */
     { "OpenLog-12 (Rec709-Knee)", 1u, 2u, 1u, 0u, 8.0f, 465u, 191u,
       { 1024, 0, 0,  0, 1024, 0,  0, 0, 1024 } },
 
-    /* 6: Parametric CineLog (C1-smooth 13.5-stop neutral) — VUI (9, 2, 9) */
+    /* 6: Parametric CineLog (C1-smooth neutral) — VUI (9, 2, 9) */
     { "Parametric CineLog", 9u, 2u, 9u, 0u, 16.0f, 417u, 146u,
       { 1024, 0, 0,  0, 1024, 0,  0, 0, 1024 } },
 };
@@ -221,25 +222,25 @@ float pro_log_eval_oetf(ProCinemaLogProfile profile, float x) {
         }
 
         case PRO_LOG_OPENLOG_14:
-            /* Clean-room 14-stop C1-continuous log10 curve (black=113, mid18=405) */
+            /* C1-continuous log10 curve (black=113, mid18=405) */
             return eval_parametric_oetf(x, PRO_LOG_BASE_LOG10,
                                         5.5f, 0.06f, 0.245f, 0.391f,
                                         0.01f, 5.088798f, 0.109983f);
 
         case PRO_LOG_OPENLOG_15:
-            /* Clean-room 15-stop C1-continuous log2 curve (black=29, mid18=353, peak=32.0) */
+            /* C1-continuous log2 curve (black=29, mid18=353, peak=32.0) */
             return eval_parametric_oetf(x, PRO_LOG_BASE_LOG2,
                                         16.0f, 0.25f, 0.088f, 0.200f,
                                         0.005f, 6.155499f, 0.028470f);
 
         case PRO_LOG_OPENLOG_12:
-            /* Clean-room 12-stop C1-continuous display log (black=191, mid18=465, peak=8.0) */
+            /* C1-continuous display log (black=191, mid18=465, peak=8.0) */
             return eval_parametric_oetf(x, PRO_LOG_BASE_LOG10,
                                         8.0f, 0.125f, 0.255f, 0.405f,
                                         0.01f, 4.321760f, 0.186280f);
 
         case PRO_LOG_PARAMETRIC:
-            /* Default clean 13.5-stop C1-continuous parametric curve (black=146, mid18=417) */
+            /* Default clean C1-continuous parametric curve (black=146, mid18=417) */
             return eval_parametric_oetf(x, PRO_LOG_BASE_LOG10,
                                         6.0f, 0.08f, 0.240f, 0.392f,
                                         0.01f, 4.467029f, 0.142400f);
@@ -292,6 +293,23 @@ uint32_t pro_log_build_lut1d_10b(ProCinemaLogProfile profile,
     return 1u;
 }
 
+/* When the color matrix is identity all three axes use the same transfer.
+ * Emit the 16 red-fastest rows in each plane in XP4 upload order. Keep the
+ * halfword stores valid for every alignment supported by the public API. */
+static void expand_transfer_axis(const uint16_t axis[PRO_LOG_GRID_DIM], uint16_t *dst) {
+    for (unsigned b = 0; b < PRO_LOG_GRID_DIM; ++b) {
+        for (unsigned g = 0; g < PRO_LOG_GRID_DIM; ++g) {
+            uint16_t blue = axis[b], green = axis[g];
+            for (unsigned r = 0; r < PRO_LOG_GRID_DIM; ++r) {
+                *dst++ = axis[r];
+                *dst++ = green;
+                *dst++ = blue;
+                *dst++ = 0;
+            }
+        }
+    }
+}
+
 uint32_t pro_log_build_hw_3dlut_12b(ProCinemaLogProfile profile,
                                     uint16_t *out_lut_4096x4,
                                     uint32_t clean_dcache) {
@@ -299,6 +317,18 @@ uint32_t pro_log_build_hw_3dlut_12b(ProCinemaLogProfile profile,
     if (!sp || !out_lut_4096x4) return 0u;
 
     const int16_t *m = sp->ccm_q10;
+    float step = sp->linear_max * (1.0f / 15.0f);
+    if (m[0] == 1024 && m[4] == 1024 && m[8] == 1024 &&
+        !(m[1] | m[2] | m[3] | m[5] | m[6] | m[7])) {
+        uint16_t axis[PRO_LOG_GRID_DIM];
+        for (unsigned i = 0; i < PRO_LOG_GRID_DIM; ++i) {
+            float y = pro_log_eval_oetf(profile, (float)i * step);
+            axis[i] = (uint16_t)round_clamp_i32(y * 4095.0f, 0, 4095);
+        }
+        expand_transfer_axis(axis, out_lut_4096x4);
+        if (clean_dcache) cinema_log_dcache_clean(out_lut_4096x4, PRO_LOG_3DLUT_BYTES);
+        return 1u;
+    }
     float c00 = (float)m[0] * (1.0f / 1024.0f);
     float c01 = (float)m[1] * (1.0f / 1024.0f);
     float c02 = (float)m[2] * (1.0f / 1024.0f);
@@ -309,10 +339,7 @@ uint32_t pro_log_build_hw_3dlut_12b(ProCinemaLogProfile profile,
     float c21 = (float)m[7] * (1.0f / 1024.0f);
     float c22 = (float)m[8] * (1.0f / 1024.0f);
 
-    float step = sp->linear_max * (1.0f / 15.0f);
-
-    /* XP4 16^3 LUT layout verified @ 0x017F1C8C: [r][g][b][4] = u16(R,G,B,0) */
-    uint32_t idx = 0u;
+    /* XP4 16^3 LUT layout verified @ 0x017F1C8C: [b][g][r][4] = u16(R,G,B,0) */
     for (uint32_t ri = 0u; ri < PRO_LOG_GRID_DIM; ri++) {
         float rl = (float)ri * step;
         for (uint32_t gi = 0u; gi < PRO_LOG_GRID_DIM; gi++) {
@@ -325,11 +352,12 @@ uint32_t pro_log_build_hw_3dlut_12b(ProCinemaLogProfile profile,
                 uint16_t ro = (uint16_t)round_clamp_i32(pro_log_eval_oetf(profile, tr) * 4095.0f, 0, 4095);
                 uint16_t go = (uint16_t)round_clamp_i32(pro_log_eval_oetf(profile, tg) * 4095.0f, 0, 4095);
                 uint16_t bo = (uint16_t)round_clamp_i32(pro_log_eval_oetf(profile, tb) * 4095.0f, 0, 4095);
+                /* XP4 increments red first, then green, then blue. */
+                uint32_t idx = 4u * (ri + 16u * (gi + 16u * bi));
                 out_lut_4096x4[idx + 0u] = ro;
                 out_lut_4096x4[idx + 1u] = go;
                 out_lut_4096x4[idx + 2u] = bo;
                 out_lut_4096x4[idx + 3u] = 0u;
-                idx += 4u;
             }
         }
     }
@@ -547,20 +575,7 @@ uint32_t pro_log_sd_build_hw_3dlut_12b(const ProSdLogProfile *sd,
         axis[k] = sd_eval_12b_at_norm(sd, (float)k * step);
     }
 
-    uint32_t idx = 0u;
-    for (uint32_t ri = 0u; ri < PRO_LOG_GRID_DIM; ri++) {
-        uint16_t ro = axis[ri];
-        for (uint32_t gi = 0u; gi < PRO_LOG_GRID_DIM; gi++) {
-            uint16_t go = axis[gi];
-            for (uint32_t bi = 0u; bi < PRO_LOG_GRID_DIM; bi++) {
-                out_lut_4096x4[idx + 0u] = ro;
-                out_lut_4096x4[idx + 1u] = go;
-                out_lut_4096x4[idx + 2u] = axis[bi];
-                out_lut_4096x4[idx + 3u] = 0u;
-                idx += 4u;
-            }
-        }
-    }
+    expand_transfer_axis(axis, out_lut_4096x4);
     if (clean_dcache) {
         cinema_log_dcache_clean(out_lut_4096x4, PRO_LOG_3DLUT_BYTES);
     }

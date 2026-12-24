@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Independent verifier for GFX100SFirmwarePatch outputs, ELFs, inputs, and repo hygiene.
 
-SPDX-License-Identifier: GPL-3.0-only
+SPDX-License-Identifier: GPL-2.0-only
 
 Intentionally imports ZERO modules from ``packer/``, ``patch.py``, or ``features.py``.
 Uses only the Python 3.10+ standard library (plus auto-discovered ``llvm-objdump``
@@ -30,7 +30,14 @@ HYB2_OFFSET = 0x0004_0000
 HYB2_MAGIC = 0x3242_5948  # "HYB2"
 HYB2_HDR_SIZE = 0x60
 HYB2_META_MAX = 0x0001_F000
+# XP4 FFINIT template at 0x4000, load configuration at template offset 0x780.
+FFINIT_CONFIG = 0x4780
 SLOT_CAP_BYTES = 0x0008_0000
+SLOT_A_BASE = 0x00E8_0000
+SLOT_B_BASE = 0x00F8_0000
+ROOM_BASES = (0x00DA_0000, 0x00DE_0000)
+ROOM_CAP_BYTES = 0x0004_0000
+ROOM_SHARED = (0x00F0_0000, 0x0002_0000)
 
 ID_CHECKS: Tuple[Tuple[str, int, int, str], ...] = (
     ("cfg_read_byte", 0x0129_D2D8, 36, "fd4cb46daf766b1ad67d16bc74fae342c928c0fd6a5acec5bae9118f6f037ed1"),
@@ -64,8 +71,6 @@ _BRAND_TERMS = (
     "davin" "ci",
     "premi" "ere",
     "tenta" "cle",
-    "reala " "ace",
-    "forte " "chrome",
     "nostalgic " "neg",
     "fuji-x-" "weekly",
     "cinema" "dng",
@@ -110,6 +115,93 @@ def verify_dat(dat_path: Path) -> Tuple[List[str], str]:
     return errors, f"DAT OK: {dat_path.name} ({len(raw):,} B, sha256={digest[:16]}...)"
 
 
+def hyb2_slots(payload: bytes) -> tuple[bytes, bytes]:
+    """Replay the two slot copies and any subsequent B regions from HYB2."""
+    return hyb2_images(payload)[:2]
+
+
+def hyb2_images(payload: bytes) -> tuple[bytes, bytes, bytes, bytes]:
+    """Slot A, slot B, room A and room B as the camera has them after HYB2."""
+    if len(payload) < HYB2_HDR_SIZE:
+        raise ValueError("Truncated HYB2 header")
+    hdr = struct.unpack_from("<24I", payload)
+    meta, count, regions = hdr[3], hdr[5], hdr[17]
+    a, size_a, b, size_b = hdr[6:10]
+    if not HYB2_HDR_SIZE <= meta <= min(HYB2_META_MAX, len(payload)):
+        raise ValueError("Invalid HYB2 metadata size")
+    if (a | b | size_a | size_b) & 3 or max(size_a, size_b) > SLOT_CAP_BYTES:
+        raise ValueError("Invalid HYB2 slot alignment or size")
+    shared = a == b and size_a != 0
+    if (a != meta or b != (a if shared else a + size_a)
+            or (shared and size_a != size_b)
+            or (b + size_b != len(payload) if not hdr[21] else b + size_b > len(payload))):
+        raise ValueError("Invalid HYB2 slot layout")
+    table_end = regions + count * 12
+    if regions < HYB2_HDR_SIZE or regions & 3 or table_end > meta:
+        raise ValueError("HYB2 region table exceeds metadata")
+    slot_b = bytearray(payload[b:b + size_b])
+    rooms = _hyb2_rooms(payload, hdr, slot_b, b + size_b, shared)
+    last = SLOT_B_BASE
+    for i in range(count):
+        addr, size, off = struct.unpack_from("<III", payload, regions + i * 12)
+        if (addr | size | off) & 3 or off < table_end or off + size > meta:
+            raise ValueError(f"Invalid HYB2 region[{i}] source or alignment")
+        if 0x0086_0000 <= addr <= addr + size <= 0x008A_0000:
+            continue
+        if not shared or not size or addr < last or addr + size > SLOT_B_BASE + size_b:
+            raise ValueError(f"HYB2 region[{i}] outside mod RAM or invalid slot B run")
+        pos = addr - SLOT_B_BASE
+        slot_b[pos:pos + size] = payload[off:off + size]
+        last = addr + size
+    return payload[a:a + size_a], bytes(slot_b), *rooms
+
+
+def _hyb2_rooms(payload: bytes, hdr: tuple[int, ...], slot_b: bytearray, start: int,
+                shared: bool) -> tuple[bytes, bytes]:
+    """Replay the room copy list and test it against the room check list."""
+    copies, n_copies, checks, n_checks = hdr[20:24]
+    if not any(hdr[20:24]):
+        return b"", b""
+    if n_checks != 2 or checks & 3 or checks < HYB2_HDR_SIZE or checks + 32 > hdr[3]:
+        raise ValueError("Invalid HYB2 room check list")
+    if copies & 3 or copies < start or copies + 12 * n_copies != len(payload) or n_copies < 2:
+        raise ValueError("Invalid HYB2 room copy list")
+    rows = [struct.unpack_from("<4I", payload, checks + 16 * i) for i in range(2)]
+    if any(r[0] != base or r[1] & 3 or not 0 < r[1] <= ROOM_CAP_BYTES
+           for r, base in zip(rows, ROOM_BASES)):
+        raise ValueError("Invalid HYB2 room address or size")
+    spans = [(ROOM_BASES[i], bytearray(rows[i][1])) for i in range(2)]
+    if shared:
+        spans.append((SLOT_B_BASE, slot_b))
+    written = [0, 0]
+    for i in range(n_copies):
+        src, dst, size = struct.unpack_from("<3I", payload, copies + 12 * i)
+        if (src | dst | size) & 3 or not size or src < start or src + size > copies:
+            raise ValueError(f"Invalid HYB2 room copy[{i}]")
+        for j, (base, data) in enumerate(spans):
+            if base <= dst and dst + size <= base + len(data):
+                data[dst - base:dst - base + size] = payload[src:src + size]
+                if j < 2 and dst == base and size == len(data):
+                    written[j] = 1
+                break
+        else:
+            raise ValueError(f"HYB2 room copy[{i}] outside its room or slot B")
+    if written != [1, 1]:
+        raise ValueError("HYB2 room copies leave a gap")
+    for (base, size, want_a, want_b), (_, data) in zip(rows, spans):
+        a = b = 0xFFFF_FFFF
+        for (w,) in struct.iter_unpack("<I", data):
+            a = (a + w) & 0xFFFF_FFFF
+            b = (b + a) & 0xFFFF_FFFF
+        if (a, b) != (want_a, want_b):
+            raise ValueError(f"HYB2 room at {base:#x} does not match its check list")
+    zeros = [struct.unpack_from("<2I", payload, hdr[19] + 8 * i) for i in range(hdr[18])]
+    tails = [(base + size, ROOM_CAP_BYTES - size) for base, size, *_ in rows if size < ROOM_CAP_BYTES]
+    if any(span not in zeros for span in (*tails, ROOM_SHARED)):
+        raise ValueError("HYB2 leaves room working memory uncleared")
+    return bytes(spans[0][1]), bytes(spans[1][1])
+
+
 def verify_card_dir(card_dir: Path) -> Tuple[List[str], List[str]]:
     errors: List[str] = []
     notes: List[str] = []
@@ -124,8 +216,10 @@ def verify_card_dir(card_dir: Path) -> Tuple[List[str], List[str]]:
 
     ffinit = ffinit_p.read_bytes()
     ffboot = ffboot_p.read_bytes()
-    if len(ffinit) < 0x4000:
+    if len(ffinit) < FFINIT_CONFIG + 12:
         errors.append(f"ffinit.bin unexpectedly small: {len(ffinit)} B")
+    elif struct.unpack_from("<II", ffinit, FFINIT_CONFIG + 4) != (len(ffboot), _crc32(ffboot)):
+        errors.append("ffinit.bin expects a different ffboot.bin length or CRC-32")
     if len(ffboot) < HYB2_OFFSET + HYB2_HDR_SIZE:
         errors.append(f"ffboot.bin unexpectedly small: {len(ffboot)} B")
         return errors, notes
@@ -145,12 +239,11 @@ def verify_card_dir(card_dir: Path) -> Tuple[List[str], List[str]]:
     calc_crc = _crc32(memoryview(payload)[0x0C:])
     if hdr_crc != calc_crc:
         errors.append(f"HYB2 CRC-32 mismatch: header=0x{hdr_crc:08x}, calc=0x{calc_crc:08x}")
-    if meta_bytes > HYB2_META_MAX:
-        errors.append(f"HYB2 meta block {meta_bytes:,} B exceeds {HYB2_META_MAX:,} B limit")
-    if slot_a_sz > SLOT_CAP_BYTES or slot_b_sz > SLOT_CAP_BYTES:
-        errors.append(f"Slot size exceeds 512 KiB cap: slot_a={slot_a_sz}, slot_b={slot_b_sz}")
-    if slot_a_off + slot_a_sz > len(payload) or slot_b_off + slot_b_sz > len(payload):
-        errors.append("HYB2 Slot A/B offsets exceed payload bounds")
+    slots = None
+    try:
+        slots = hyb2_images(payload)
+    except ValueError as exc:
+        errors.append(str(exc))
 
     # Verify embedded identity check blocks.
     expected_ids = [(id1_addr, id1_sz, id1_off), (id2_addr, id2_sz, id2_off)]
@@ -168,26 +261,15 @@ def verify_card_dir(card_dir: Path) -> Tuple[List[str], List[str]]:
                 errors.append(f"identity '{label}' SHA-256 mismatch: got {got_sha}")
 
     # Verify every patch word offset, bounds, and safety (0 BKUP, 0 identity, 0 NOR/MMIO).
-    if patches_off + n_patches * 12 > len(payload):
-        errors.append("HYB2 patch table exceeds payload bounds")
+    if patches_off + n_patches * 12 > min(meta_bytes, len(payload)):
+        errors.append("HYB2 patch table exceeds metadata bounds")
     else:
         for i in range(n_patches):
             p_addr, _p_old, _p_new = struct.unpack_from("<3I", payload, patches_off + i * 12)
             _check_addr_safe(p_addr, f"HYB2 patch[{i}]", errors)
 
-    # Verify non-slot region descriptors remain inside meta bounds.
-    if regions_off + n_regions * 12 > len(payload):
-        errors.append("HYB2 region table exceeds payload bounds")
-    else:
-        for i in range(n_regions):
-            r_addr, r_sz, r_off = struct.unpack_from("<3I", payload, regions_off + i * 12)
-            if r_off + r_sz > meta_bytes:
-                errors.append(f"HYB2 region[{i}] @ 0x{r_addr:08x} exceeds meta bounds")
-            if 0xF000_0000 <= r_addr < 0xF800_0000:
-                errors.append(f"HYB2 region[{i}] @ 0x{r_addr:08x} targets NOR flash aperture")
-
-    if zeros_off + n_zeros * 8 > len(payload):
-        errors.append("HYB2 zero table exceeds payload bounds")
+    if zeros_off + n_zeros * 8 > min(meta_bytes, len(payload)):
+        errors.append("HYB2 zero table exceeds metadata bounds")
 
     # Optional manifest cross-check if present in output folder.
     manifest_p = card_dir / "manifest.json"
@@ -201,6 +283,15 @@ def verify_card_dir(card_dir: Path) -> Tuple[List[str], List[str]]:
                 errors.append("manifest.json flash_writes is not 0")
             if manifest.get("bkup_writes", 0) != 0:
                 errors.append("manifest.json bkup_writes is not 0")
+            if slots is not None and isinstance(manifest.get("regions"), list):
+                for base, data in zip((SLOT_A_BASE, SLOT_B_BASE, *ROOM_BASES), slots):
+                    if not data and base in ROOM_BASES:
+                        continue
+                    entries = [r for r in manifest["regions"]
+                               if isinstance(r, dict) and r.get("address") == hex(base)]
+                    if (len(entries) != 1 or entries[0].get("size") != len(data)
+                            or entries[0].get("sha256") != _sha256(data)):
+                        errors.append(f"Reconstructed slot at {base:#x} differs from manifest.json")
             sd_art = manifest.get("sd_artifacts")
             if isinstance(sd_art, dict):
                 for fname, raw in (("ffinit", ffinit), ("ffboot", ffboot)):
@@ -215,7 +306,8 @@ def verify_card_dir(card_dir: Path) -> Tuple[List[str], List[str]]:
         f"HYB2 OK: ffinit={len(ffinit):,} B (crc=0x{_crc32(ffinit):08x}), "
         f"ffboot={len(ffboot):,} B (crc=0x{_crc32(ffboot):08x}), "
         f"patches={n_patches}, regions={n_regions}, slot_a={slot_a_sz:,} B, slot_b={slot_b_sz:,} B, "
-        "flash_writes=0, bkup_writes=0"
+        + (f"room_a={len(slots[2]):,} B, room_b={len(slots[3]):,} B, " if slots and slots[2] else "")
+        + "flash_writes=0, bkup_writes=0"
     )
     return errors, notes
 

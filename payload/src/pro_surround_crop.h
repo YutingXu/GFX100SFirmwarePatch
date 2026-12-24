@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S Pro v0.1 — Surround View Overlay & Still Digital Crop Geometry Helper
  *
@@ -46,7 +47,10 @@ typedef enum {
     PRO_ASPECT_4_5        = 5u, /* 4:5 portrait */
     PRO_ASPECT_5_4        = 6u, /* 5:4 landscape */
     PRO_ASPECT_3_2        = 7u, /* 3:2 classic */
-    PRO_ASPECT_COUNT      = 8u
+    PRO_ASPECT_3_4        = 8u,
+    PRO_ASPECT_7_6        = 9u,
+    PRO_ASPECT_239_100    = 10u,
+    PRO_ASPECT_COUNT      = 11u
 } ProAspectMask;
 
 /* Still digital crop factors (centered ROI) */
@@ -57,16 +61,6 @@ typedef enum {
     PRO_CROP_2_00X = 3u, /* 2.0x tele crop   (5824x4368, ~25 MP) */
     PRO_CROP_COUNT = 4u
 } ProCropZoom;
-
-/* Surround View overlay visual styles */
-typedef enum {
-    PRO_SURROUND_OFF             = 0u,
-    PRO_SURROUND_MASK_50         = 1u, /* Semi-transparent ~50% black outer matte */
-    PRO_SURROUND_MASK_80         = 2u, /* Dark ~80% black outer matte */
-    PRO_SURROUND_BRIGHTLINE      = 3u, /* Crisp 2px brightline frame + corner L-ticks only */
-    PRO_SURROUND_BRIGHTLINE_MASK = 4u, /* ~40% translucent matte + brightline frame */
-    PRO_SURROUND_STYLE_COUNT     = 5u
-} ProSurroundStyle;
 
 /* Computed overlay & sensor crop geometry */
 typedef struct {
@@ -83,14 +77,6 @@ typedef struct {
     uint8_t  reserved[2];
 } ProSurroundCropRect;
 
-/* Dirty rectangle for scoped DCCMVAC cache clean */
-typedef struct {
-    int16_t x;
-    int16_t y;
-    int16_t w;
-    int16_t h;
-} ProSurroundDirtyRect;
-
 /* Map ProAspectMask to verified stock eAspect enum (0x01C97F28), or 0xFF if custom */
 uint8_t pro_surround_aspect_to_stock_easpect(uint32_t aspect);
 
@@ -101,34 +87,6 @@ uint32_t pro_surround_calc_rect(
     uint32_t aspect,
     uint32_t crop,
     ProSurroundCropRect *out
-);
-
-/* Render Surround View matte/brightline into XP4 ABGR8888 (byte0=A, byte1=B, byte2=G, byte3=R).
- * Touches ONLY outer matte strips and/or 2px brightline/corner ticks (never interior pixels).
- * Writes up to 4 dirty rectangles for scoped DCCMVAC clean. Returns dirty-rect count (0..4). */
-uint32_t pro_surround_render_abgr(
-    uint32_t *fb,
-    int32_t stride_px,
-    int32_t fb_w,
-    int32_t fb_h,
-    uint32_t aspect,
-    uint32_t crop,
-    uint32_t style,
-    uint32_t bright_abgr,
-    ProSurroundDirtyRect out_rects[4]
-);
-
-/* Clear outer matte/brightline regions back to transparent 0x00000000 (prevents ghosting).
- * Returns dirty-rect count (0..4). */
-uint32_t pro_surround_clear_abgr(
-    uint32_t *fb,
-    int32_t stride_px,
-    int32_t fb_w,
-    int32_t fb_h,
-    uint32_t aspect,
-    uint32_t crop,
-    uint32_t style,
-    ProSurroundDirtyRect out_rects[4]
 );
 
 #ifdef __cplusplus

@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Pure-Python in-memory BYO-firmware unpacker for Fujifilm GFX100S 2.13.
 
-SPDX-License-Identifier: GPL-3.0-only
+SPDX-License-Identifier: GPL-2.0-only
+
+``decompress_method4`` is adapted from ``decode_method4`` in fujimod
+(github.com/justjake/fujimod, GPL-2.0-only, crates/firmware/src/lib.rs). Ported from
+Rust to Python by Yuting Xu, December 2026. See NOTICE.md.
 
 Strictly Python 3.10+ stdlib. Zero Fujifilm proprietary firmware bytes are
 stored anywhere in this repository: users supply their own official

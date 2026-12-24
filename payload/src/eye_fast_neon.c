@@ -1,3 +1,7 @@
+/* Contains the region structure and parts of the patch resampling from xlxsui/gfx100s-firmware
+ * (GPL-2.0, src/eye_search/native_eye_flow.c, commit b9532fb, 5 December 2026).
+ * Changed for firmware 2.13 by Yuting Xu on 17, 20 and 22 December 2026. See NOTICE.md. */
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S 2.13 Ultra-Fast Real-Silicon ARMv7 Core-SIMD Fused Eye-Search Pipeline (v3)
  *
@@ -22,6 +26,7 @@
  */
 
 #include "pro_mem_guard.h"
+#include "pro_eye_retry.h"
 
 #ifndef PRO_SHARED_STATE
 #  if defined(__arm__) && !defined(PRO_AB_HOST_TEST)
@@ -36,10 +41,6 @@
 #endif
 
 #define EYE_MAX_PATCH_DIM 64
-#define EYE_RANK_MAX_TREES 12
-#define EYE_RANK_MAX_NODES 180
-#define EYE_RANK_MAX_FEATS 17
-#define EYE_RANK_MAX_DEPTH 32
 
 typedef struct {
     u16 flags;
@@ -55,16 +56,6 @@ typedef struct {
     i32 sum_gray;
 } EyeRegion;
 
-typedef struct {
-    i16 feature, threshold, left, right, score, unused;
-} EyeRankNode;
-
-typedef struct {
-    i32 enabled, trees, accept, margin;
-    i16 roots[12];
-    EyeRankNode nodes[180];
-} EyeRankModel;
-
 /* Clean lock-free VFPv4-D16 telemetry snapshot for AI SUBJECT AF -> HUMAN+EYE OSD wiring */
 typedef struct {
     volatile u32 seq;     /* Seqlock: even=stable, odd=updating */
@@ -79,7 +70,6 @@ typedef struct {
     u16 reserved;
 } GfxProEyeAfTelemetry;
 
-volatile EyeRankModel gfx_eye_rank_model = {0};
 PRO_SHARED_STATE GfxProEyeAfTelemetry g_gfx_pro_eye_af_telem;
 
 const GfxProEyeAfTelemetry *gfx_pro_eye_af_get_telemetry(void) {
@@ -949,101 +939,11 @@ int gfx_eye_ccl_neon(EyeRegion *__restrict regions,
                         thresh, write_label_map, parent_local);
 }
 
-static inline i32 rank_region_fast(const EyeRankModel *__restrict m, const i32 *__restrict f) {
-    i32 result = 0;
-    i32 ntrees = m->trees;
-    if (ntrees <= 0 || ntrees > EYE_RANK_MAX_TREES) return 0;
-    for (i32 t = 0; t < ntrees; ++t) {
-        i32 at = m->roots[t];
-        for (i32 depth = 0; depth < EYE_RANK_MAX_DEPTH; ++depth) {
-            if ((u32)at >= (u32)EYE_RANK_MAX_NODES) break;
-            const EyeRankNode *node = &m->nodes[at];
-            if (node->feature < 0) {
-                result += node->score;
-                break;
-            }
-            if (node->feature >= EYE_RANK_MAX_FEATS) break;
-            at = (f[node->feature] <= node->threshold) ? node->left : node->right;
-        }
-    }
-    return result;
-}
-
 __attribute__((noinline))
 void gfx_eye_select_fast(u16 *output, EyeRegion *regions, i32 count,
                          const u16 *parameters, u32 eye, u32 mode,
                          const void *thresholds) {
     if (!output || !regions || !parameters) return;
-    if (gfx_eye_rank_model.enabled && (eye == 9 || eye == 10)) {
-        const EyeRankModel *m = (const EyeRankModel *)&gfx_eye_rank_model;
-        if (m->trees <= 0 || m->trees > EYE_RANK_MAX_TREES) {
-            gfx_pro_guard_record_fault(PRO_GUARD_ERR_EYE_BAD_TREE, (u32)m->trees, eye);
-            STOCK_SELECT(output, regions, count, parameters, eye, mode, thresholds);
-            return;
-        }
-        u32 width = parameters[1];
-        u32 height = parameters[2];
-        if (width == 0u || height == 0u || width > (u32)EYE_MAX_PATCH_DIM || height > (u32)EYE_MAX_PATCH_DIM) {
-            STOCK_SELECT(output, regions, count, parameters, eye, mode, thresholds);
-            return;
-        }
-        u32 wh = width * height;
-        u32 inv_w = (256u << 16) / width;
-        u32 inv_h = (256u << 16) / height;
-        u32 inv_wh = (256u << 16) / wh;
-
-        if (count > 50) count = 50;
-        i32 best = -1, score = -1, second = -1;
-        u16 best_x = 0, best_y = 0;
-        for (i32 i = 0; i < count; ++i) {
-            EyeRegion *r = &regions[i];
-            if (!r->flags || !r->count) continue;
-            i32 w = (i32)r->right - (i32)r->left + 1;
-            i32 h = (i32)r->bottom - (i32)r->top + 1;
-            if (w <= 0 || h <= 0) continue;
-            i32 area = w * h;
-            if (area <= 0) continue;
-            u32 n = (u32)r->count;
-            i32 x, y, avg_g;
-            if (n == 1u) {
-                x = r->sum_x;
-                y = r->sum_y;
-                avg_g = r->sum_gray;
-            } else {
-                u32 inv_n = (0xFFFFFFFFu / n) + 1u;
-                x = (i32)(((unsigned long long)(u32)r->sum_x * (unsigned long long)inv_n) >> 32);
-                y = (i32)(((unsigned long long)(u32)r->sum_y * (unsigned long long)inv_n) >> 32);
-                avg_g = (i32)(((unsigned long long)(u32)r->sum_gray * (unsigned long long)inv_n) >> 32);
-            }
-            i32 f[17];
-            f[0] = (i32)(((u32)x * inv_w) >> 16);
-            f[1] = (i32)(((u32)y * inv_h) >> 16);
-            f[2] = f[0] < 128 ? 128 - f[0] : f[0] - 128;
-            f[3] = f[1] < 128 ? 128 - f[1] : f[1] - 128;
-            f[4] = (i32)(((u32)w * inv_w) >> 16);
-            f[5] = (i32)(((u32)h * inv_h) >> 16);
-            f[6] = ((i32)n << 8) / area;
-            f[7] = (i32)(((u32)area * inv_wh) >> 16);
-            f[8] = avg_g;
-            f[9] = (w << 5) / h;
-            f[10] = (i32)((n * inv_wh) >> 16);
-            f[11] = (i32)(((u32)r->span_count * inv_wh) >> 16);
-            f[12] = r->flags >> 3;
-            f[13] = (i32)(((u32)r->left * inv_w) >> 16);
-            f[14] = (i32)(((u32)r->top * inv_h) >> 16);
-            f[15] = (i32)(((u32)r->right * inv_w) >> 16);
-            f[16] = (i32)(((u32)r->bottom * inv_h) >> 16);
-
-            i32 val = rank_region_fast(m, f);
-            if (val > score) { second = score; score = val; best = i; best_x = (u16)x; best_y = (u16)y; }
-            else if (val > second) { second = val; }
-        }
-        if (best >= 0 && score >= m->accept && score - second >= m->margin) {
-            output[0] = best_x;
-            output[1] = best_y;
-            return;
-        }
-    }
     STOCK_SELECT(output, regions, count, parameters, eye, mode, thresholds);
 }
 
@@ -1081,11 +981,10 @@ static int eye_stage34_ccl_select(EyeRegion *__restrict regions,
     return 0;
 }
 
-extern u32 gfx_pro_native_menus_get_ai_subject_af(void) __attribute__((weak));
+extern u32 gfx_af_target_owned(void) __attribute__((weak));
 
-int gfx_single_eye_search_fast(u16 *point, const u8 *image, u32 img_w, u32 img_h,
-                               u32 radius, const u16 *params, u32 roll, u32 eye) {
-    gfx_pro_guard_hook_enter(PRO_GUARD_SLOT_EYE_AF);
+int gfx_eye_search_candidate(u16 *point, const u8 *image, u32 img_w, u32 img_h,
+                             u32 radius, const u16 *params, u32 roll, u32 eye) {
     int ret = 0;
 
     if (!point || !image || !params) {
@@ -1093,10 +992,8 @@ int gfx_single_eye_search_fast(u16 *point, const u8 *image, u32 img_w, u32 img_h
         goto out;
     }
 
-    /* Subject AF mode 5 = VEHICLE (pro_native_menus.h:214, item_val 0x25):
-     * skip human pupil/iris search so headlights/grilles never steal eye lock. */
-    if (gfx_pro_native_menus_get_ai_subject_af != (u32 (*)(void))0 &&
-        gfx_pro_native_menus_get_ai_subject_af() == 5u) {
+    /* This pass follows a bird, animal or vehicle, so there is no human eye to find. */
+    if (gfx_af_target_owned != (u32 (*)(void))0 && gfx_af_target_owned()) {
         goto out;
     }
 
@@ -1151,6 +1048,14 @@ int gfx_single_eye_search_fast(u16 *point, const u8 *image, u32 img_w, u32 img_h
     ret = STOCK_STAGE5(point, center, step, params, roll, eye, thresh, regions) ? 1 : 0;
 
 out:
+    return ret;
+}
+
+int gfx_single_eye_search_fast(u16 *point, const u8 *image, u32 img_w, u32 img_h,
+                               u32 radius, const u16 *params, u32 roll, u32 eye) {
+    /* Keep speculative retry candidates out of the primary-search OSD. */
+    gfx_pro_guard_hook_enter(PRO_GUARD_SLOT_EYE_AF);
+    int ret = gfx_eye_search_candidate(point, image, img_w, img_h, radius, params, roll, eye);
     /* Publish lock-free SMP-safe seqlock eye telemetry for AI SUBJECT AF -> HUMAN+EYE OSD */
     if (point) {
         u16 px = point[0];

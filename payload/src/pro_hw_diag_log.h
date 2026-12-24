@@ -1,7 +1,7 @@
 /*
  * GFX100S 2.13 Real-Hardware Boot / Shutdown / Crash Diagnostic Logger
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Strictly freestanding ARMv7 Cortex-A7 (`-mfpu=vfpv4-d16`, ZERO VFP/NEON,
  * ZERO libc, ZERO heap, ZERO flash/BKUP writes):

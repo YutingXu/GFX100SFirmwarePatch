@@ -2,7 +2,7 @@
  * GFX100S 2.13 Real-Camera Autonomous HIL Bridge Endpoint (`0x0089F700`, 'HIL1')
  * + Hardware Microsecond Timing / Perf Ring (`0x0089F740..0x0089F7FF`, 'PRF1')
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Strictly freestanding ARMv7 Cortex-A7 (`-mcpu=cortex-a7 -mfpu=vfpv4-d16`):
  *   - ZERO NEON (0xF2/F3/F4), ZERO D16..D31, ZERO VFP math, ZERO libc *UND*, ZERO div64.
@@ -143,8 +143,8 @@ typedef enum {
 #define PRO_HIL_FW_MENU_TBL_ADDR      0x01B07E7Cu /* u32 */
 #define PRO_HIL_FW_MENU_CUR_IDX_ADDR  0x01B07E88u /* u32 */
 #define PRO_HIL_FW_AF_STATUS_ADDR     0x01CC1CF5u /* u8: 0=NONE, 1=SEARCH, 2=LOCK */
-#define PRO_HIL_FW_CARD_STORING_0     0x0186DA30u /* u8: slot 1 storing */
-#define PRO_HIL_FW_CARD_STORING_1     0x0186DC80u /* u8: slot 2 storing */
+/* Both PERF_NOW and SHUTTER preserve the existing one-byte field. */
+#define PRO_HIL_CARD_UNKNOWN          0xFFu /* No verified card status on 2.13 */
 
 /* Movie switch override modes (`PRO_HIL_OP_SET_MOVIE_MODE` arg0, #399) */
 #define PRO_HIL_MOVIE_RESTORE     0u /* Restore stock GPIO(7,5) lever callbacks */
@@ -294,7 +294,7 @@ _Static_assert(sizeof(ProPerfRing) == 192u, "ProPerfRing must fit 0x0089F740..0x
  *    arg0   = start register (0..0x0FFF), shadow byte offset (0..0x0FFF),
  *             or 0x028DFC4C table-0 index (0..254 when FLAG_TBL255 set)
  *    arg1   = count (clamped 1..64 bytes per call)
- *    arg2   = flags (0=pure read-only SPI4 cmd 0x82 via 0x023937C0+0x02393B14 [0 writes to 0x004F!],
+ *    arg2   = flags (0=direct sensor read, refused since 0.2: stock's read waits without a limit,
  *                    bit0=FLAG_SHADOW 0x02FED698 RAM [0 SPI4 traffic],
  *                    bit1=FLAG_TBL255 index 255 unique regs of 0x028DFC4C)
  *    res[0] = byte count written (1..64)
@@ -317,7 +317,7 @@ typedef struct {
     uint32_t menu_cur_idx;
     uint32_t lcdc1_hits;
     uint32_t af_status;
-    uint32_t card_storing;
+    uint32_t card_storing; /* 0 = idle, 1 = busy, PRO_HIL_CARD_UNKNOWN = unverified */
     uint32_t tmr7_reload;
 } ProHilSysSnapshot;
 
@@ -362,7 +362,8 @@ void gfx_pro_hil_reset_state(void);
 
 /* Non-blocking, lock-free shutter-transition state-machine step (host-testable core).
  * Watches eLastScrNo (0x0102/0x0100 REC -> 0x011C/0x011D S1 -> 0x0509 S2 -> REC ready),
- * af_status (0x01CC1CF5), and card_storing (0x0186DA30/0x0186DC80).
+ * af_status (0x01CC1CF5), and an optional verified card state supplied by the HAL.
+ * An unknown sample breaks the timeline so neither edge can span a gap.
  * Returns count of PerfRing events stamped (0 when steady-state idle). */
 uint32_t gfx_pro_hil_obs_step(ProPerfRing *ring, uint32_t now_us,
                               uint32_t scr_no, uint32_t af_status,
@@ -370,7 +371,7 @@ uint32_t gfx_pro_hil_obs_step(ProPerfRing *ring, uint32_t now_us,
 
 /* Hardware-direct, ZERO-LOCK, ISR-safe 60 Hz shutter-transition observer.
  * Safe to invoke directly from the LCDC1 hook (`pro_osd_abgr_hook.c`).
- * Reads eLastScrNo / af_status / card_storing and samples 54 MHz Timer 7 ONLY on transitions. */
+ * Reads eLastScrNo / af_status and samples 54 MHz Timer 7 ONLY on transitions. */
 void gfx_pro_hil_obs_tick(void);
 
 /* Execute one mailbox command if pending and advance any auto-release timer.

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "pro_usbc_dwc3_uvc.h"
 #include "pro_ab_slots.h"
 

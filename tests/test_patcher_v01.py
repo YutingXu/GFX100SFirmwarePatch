@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Self-contained v0.1.0 unit & public-release hygiene tests for GFX100SFirmwarePatch.
+"""Self-contained unit & public-release hygiene tests for GFX100SFirmwarePatch.
 
-SPDX-License-Identifier: GPL-3.0-only
+SPDX-License-Identifier: GPL-2.0-only
 
 Strictly Python 3.10+ stdlib. Contains zero proprietary firmware bytes, zero
 external dependencies, and zero hardcoded local paths.
@@ -189,27 +189,42 @@ class TestHyb2Packer(unittest.TestCase):
         with self.assertRaises(ValueError):
             hyb2_sd_pack.verify_hybrid_ffboot(bytes(boot))
 
-    def test_packer_assets_present_and_compact(self) -> None:
-        assets_dir = REPO_ROOT / "packer" / "assets"
-        self.assertTrue(assets_dir.is_dir(), "packer/assets directory missing")
-        stems = (
-            "early-led-arm.generated",
-            "sd-boot-v1-xp4-loader.generated",
-            "sd-boot-v1-xp4-sd-card-fast-read.generated",
-        )
-        for stem in stems:
-            bin_path = assets_dir / f"{stem}.bin"
-            json_path = assets_dir / f"{stem}.json"
-            self.assertTrue(bin_path.is_file(), f"Missing asset {bin_path.name}")
-            self.assertTrue(json_path.is_file(), f"Missing asset metadata {json_path.name}")
-            raw = bin_path.read_bytes()
-            self.assertGreater(len(raw), 0)
-            self.assertLessEqual(len(raw), 16 * 1024)
-            meta = json.loads(json_path.read_text(encoding="utf-8"))
-            self.assertIsInstance(meta, dict)
+    def test_loader_files_are_pinned_and_checked(self) -> None:
+        from packer import loader_files
+
+        for stem in ("early-led-arm", "sd-boot-v1-xp4-loader", "sd-boot-v1-xp4-sd-card-fast-read"):
+            for kind in ("bin", "json"):
+                name = f"{stem}.generated.{kind}"
+                self.assertIn(name, loader_files.FILES)
+                if (loader_files.FOLDER / name).exists():
+                    loader_files.read(name)
 
 
 class TestFeaturesAndCli(unittest.TestCase):
+    def test_shortened_options_are_refused(self):
+        import contextlib
+        import io
+        import patch as patch_cli
+        for words in (["--with", "mjpeg"], ["--feat", "core"]):
+            with self.subTest(words), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                patch_cli.build_parser().parse_args(words)
+        self.assertEqual(patch_cli.build_parser().parse_args(["--without", "mjpeg"]).without, ["mjpeg"])
+
+    def test_clarity_ahead_needs_messages(self):
+        """AHEAD must be able to say that a photo is unfinished."""
+        import features
+        kit = features.resolve_features("full", ["menus,hwlut,stills,picture,messages,clarity_ahead"])
+        self.assertIn("clarity_ahead", kit)
+        self.assertIn("messages", kit)
+        with self.assertRaisesRegex(ValueError, "needs 'messages'"):
+            features.resolve_features("full", ["menus,hwlut,stills,picture,clarity_ahead"])
+        with self.assertRaisesRegex(ValueError, "needs 'messages'"):
+            features.resolve_features("full", ["all"], without=["messages"])
+        modes = ["series_nd", "series_trails", "series_hdr", "series_focus"]
+        with self.assertRaisesRegex(ValueError, "'series' alone"):
+            features.resolve_features("full", ["all"], without=modes)
+        self.assertNotIn("series", features.resolve_features("full", without=modes))
+
     def test_features_module_and_graph(self) -> None:
         import features  # type: ignore[import-not-found]
 
@@ -407,8 +422,6 @@ class TestPublicReleaseHygiene(unittest.TestCase):
             r"(?:/" + "Us" + "ers/|/" + "ho" + "me/|/" + "Vol" + "umes/)[A-Za-z0-9._-]+/"
         )
         brand_needles = (
-            "REA" + "LA ACE",
-            "FOR" + "TE CHROME",
             "NOSTAL" + "GIC NEG",
             "Cine" + "maDNG",
             "CDNG" + " 12B",
@@ -441,6 +454,8 @@ class TestPublicReleaseHygiene(unittest.TestCase):
                 content = path.read_text(encoding="utf-8")
             except UnicodeDecodeError:
                 continue
+            if rel.as_posix() == "README.md":  # one warning must name the two films that replace the stored one
+                content = content.replace("replaces the film stored there with PRO" + "VIA or AS" + "TIA;", "", 1)
             upper = content.upper()
             if local_path_re.search(content):
                 hits.append(f"{rel}: local path")

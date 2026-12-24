@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef GFX100S_PRO_FORMAT_HOOKS_H
 #define GFX100S_PRO_FORMAT_HOOKS_H
 
@@ -10,25 +11,20 @@ extern "C" {
 /* ============================================================================
  * GFX100S 2.13 Live Format Hooks (Fail-Open, VFPv4-D16 Safe, Zero BKUP/Flash)
  *
- * Implements verified, real-silicon-safe live hooks for:
+ * Live format hooks for:
  *   1. HW LSRAW Compact (~45 MB) & Fast (~56 MB) RAF (`0x02297B64`)
  *      - Sole BL caller: 0x02298544. exp_orig = 0xE92D4BF0.
  *      - Post-wrapper preserves exact stock descriptor fill; never forces
  *        12-bit packing onto a 14-bit or 16-bit IMX461 readout buffer.
  *   2. Movie 500 / 600 / 720 Mbps H.265/All-I + VUI (OpenLog-14 / OpenLog-15 / HLG)
  *      - 4K peak RC cap hook (`0x0233B60C`, exp_orig = 0xE3A02D76 -> 70/75/90M).
- *      - Safe RW SDRAM EEPROM mirror switcher (`*(u8**)0x018C3CF0` = 0x04E08000):
- *          +0x08E86..0x08E9D (24 B LE24 KiB/s bitrate table)
- *          +0x08EB3..0x08EC4 (18 B H.265 VUI prim/xfer/mat triplets)
- *        with one-time stock snapshot, warm-boot guard, D-cache clean + dsb sy,
- *        and unconditional restore to exact original bytes on return to stock.
- *   3. Pro JPEG Q98 / Q99 Copy-On-Write (`0x0233C4E0` + `0x0233C7DC`)
- *      - Hooks BL 0x042F4DE8 inside 0x0233C470 (exp_orig = 0xEB7EE240): copies
- *        the returned global 0x03ADFD7C entry into a 4-slot thread-safe CoW ring
- *        so switching back to STOCK never stays stuck at Q98/Q99 / 35 MiB!
- *      - Hooks 0x0233C7DC (exp_orig = 0xE1A03083): prevents stock `limit*2`
- *        from doubling 35 MiB into 70 MiB on a 40 MiB SDRAM buffer whenever
- *        the active param pointer belongs to our CoW ring.
+ *      - Colour tags of a log clip at the two places where stock reads its own
+ *        (`0x0233B64C` encoder, `0x0233E408` clip header). Stock's parameter
+ *        copy (`*(u8**)0x018C3CF0`) is never written: stock's service functions
+ *        save the whole copy to flash.
+ *   3. Experimental JPEG Q98 / Q99 presets at 0x0229CF8C. The normal
+ *      11648x7768 still path uses profile class 1, key 5. Copy just the
+ *      primary record and change its seed. All byte budgets remain stock.
  *
  * ZERO NEON / D16..D31, ZERO libc / *UND*, ZERO 64-bit EABI div, ZERO flash
  * or BKUP writes, ZERO runtime writes to ALL_RO 0x02000000..0x02500000.
@@ -43,8 +39,8 @@ extern "C" {
 #define PRO_FMT_HOOK_VID_RC_CAP_4K_RESUME   0x0233B614u
 #define PRO_FMT_HOOK_VID_RC_CAP_4K_ORIG     0xE3A02D76u /* mov r2, #7552 (0x1d80) */
 
-#define PRO_FMT_HOOK_JPEG_PARAM_BL_ADDR     0x0233C4E0u
-#define PRO_FMT_HOOK_JPEG_PARAM_BL_ORIG     0xEB7EE240u /* bl 0x042F4DE8 */
+#define PRO_FMT_HOOK_JPEG_PARAM_BL_ADDR     0x0229CF8Cu
+#define PRO_FMT_HOOK_JPEG_PARAM_BL_ORIG     0xEB02146Du /* bl 0x02322148 -> 0x042F4DE8 */
 #define PRO_FMT_FN_JPEG_RC_PARAM_GET        0x042F4DE8u
 
 #define PRO_FMT_HOOK_JPEG_HARD_CAP_ADDR     0x0233C7DCu
@@ -82,6 +78,15 @@ extern "C" {
 #define PRO_FMT_HOOK_IMX461_MODE_SET_ADDR   0x02509964u
 #define PRO_FMT_HOOK_IMX461_MODE_SET_RESUME 0x02509968u
 #define PRO_FMT_HOOK_IMX461_MODE_SET_ORIG   0xE92D4870u /* push {r4, r5, r6, r11, lr} */
+
+/* v12.9 Uninstalled sensor experiments */
+#define PRO_FMT_HOOK_IMX461_SHADOW_ADDR     0x024FCE84u /* bl 0x024FC180 inside 0x024FCCD8 */
+#define PRO_FMT_HOOK_IMX461_SHADOW_ORIG     0xEBFFFCBDu
+#define PRO_FMT_HOOK_STILL_REQ_SEL_ADDR     0x0239BB00u /* master still req_id selector */
+#define PRO_FMT_HOOK_STILL_REQ_SEL_RESUME   0x0239BB04u
+#define PRO_FMT_HOOK_STILL_REQ_SEL_ORIG     0xE92D48F0u /* push {r4, r5, r6, r7, r11, lr} */
+#define PRO_FMT_HOOK_ES_FPS_TIMER_ADDR      0x022EE280u /* bl 0x01296C04 inside 0x022ED668 */
+#define PRO_FMT_HOOK_ES_FPS_TIMER_ORIG      0xEBBEA25Fu
 
 #define PRO_FMT_TOTAL_HOOK_COUNT            12u
 
@@ -146,14 +151,30 @@ extern "C" {
 
 /* Open Gate 4:3 & 1:1 Crop 4K modes */
 #define PRO_FMT_OG_OFF                      0u /* Stock 16:9 / 17:9 */
-#define PRO_FMT_OG_4K_3840x2880             1u /* 3840x2880 4:3 30p (IMX461 Slot 8) */
-#define PRO_FMT_OG_29K_2880x2160            2u /* 2880x2160 safe 4:3 30p (fits stock 4K YUV!) */
-#define PRO_FMT_OG_4K_CROP_1TO1             3u /* 3840x2160 1:1 native ~3.04x crop (S4, <=30p only!) */
+#define PRO_FMT_OG_4K_3840x2880             1u /* 3840x2880 4:3 candidate, untested */
+#define PRO_FMT_OG_29K_2880x2160            2u /* 2880x2160 4:3 candidate, invalid borders on 2.13 */
+#define PRO_FMT_OG_4K_CROP_1TO1             3u /* S03 3840x2160 1:1 experiment, disabled */
 
-/* High-FPS movie modes (verified IMX461 Slots 16 & 18) */
+/* Candidate IDs only. A sensor slot is insufficient to establish movie timing. */
 #define PRO_FMT_HFPS_OFF                    0u /* Stock 23.98..59.94p */
-#define PRO_FMT_HFPS_1080P75                1u /* 1920x1080 @ 75p (Slot 16, req_id=140, 85.77p cap) */
-#define PRO_FMT_HFPS_720P120                2u /* 1280x720  @ 120p (Slot 18, req_id=204, 140.1p cap) */
+#define PRO_FMT_HFPS_1080P75                1u /* 1920x1080 @ 75p, malformed MOV and stop failure on 2.13 */
+#define PRO_FMT_HFPS_720P120                2u /* 1280x720 @ 120p, untested */
+
+/* Reasons the current movie pipeline cannot accept a late request substitution. */
+#define PRO_FMT_MOV_REJECT_MODE             (1u << 0) /* Unknown or conflicting modes */
+#define PRO_FMT_MOV_REJECT_CLASS            (1u << 1) /* Not a class-3 movie request */
+#define PRO_FMT_MOV_REJECT_LAYOUT           (1u << 2) /* Incompatible input width or recorder layout */
+#define PRO_FMT_MOV_REJECT_INPUT_WIDTH      PRO_FMT_MOV_REJECT_LAYOUT /* Original diagnostic name */
+#define PRO_FMT_MOV_REJECT_WINDOW           (1u << 3) /* Active window smaller than destination */
+#define PRO_FMT_MOV_REJECT_RATE             (1u << 4) /* No matching recorder and MVE selectors */
+#define PRO_FMT_MOV_REJECT_ASPECT           (1u << 5) /* No 4:3 movie ISP crop mapping */
+
+/* Detailed Open Gate admission failures, independent of the shared reason bits. */
+#define PRO_FMT_MOV_BUF_RAW                 (1u << 0)
+#define PRO_FMT_MOV_BUF_PROCESSING          (1u << 1)
+#define PRO_FMT_MOV_BUF_OUTPUT              (1u << 2)
+#define PRO_FMT_MOV_BUF_CROP                (1u << 3)
+#define PRO_FMT_MOV_BUF_INVALID             (1u << 4)
 
 /* Verified stock IMX461 req_ids in 0x0283EE98 / 0x028DE98C */
 #define PRO_FMT_IMX461_REQ_S0_MIN           1u   /* Slot 0: 16-bit 102MP still (1..20) */
@@ -162,21 +183,32 @@ extern "C" {
 #define PRO_FMT_IMX461_REQ_S1_MAX           40u
 #define PRO_FMT_IMX461_REQ_S2_MIN           41u  /* Slot 2: 12-bit 102MP still (41..60, 115 ms / 8.70 fps) */
 #define PRO_FMT_IMX461_REQ_S2_MAX           60u
+#define PRO_FMT_IMX461_REQ_S3_MIN           61u  /* Slot 3: 1:1 full-width strip, 6364 rows (61..80) */
+#define PRO_FMT_IMX461_REQ_S3_MAX           80u
 #define PRO_FMT_IMX461_REQ_4K_MIN           81u
 #define PRO_FMT_IMX461_REQ_4K_MAX           110u
+#define PRO_FMT_IMX461_REQ_4K_MOV_MIN       91u  /* b2=3 4K movie req_ids (S5/S6/S7) */
 #define PRO_FMT_IMX461_REQ_FHD60_MIN        111u
 #define PRO_FMT_IMX461_REQ_FHD60_MAX        121u
 #define PRO_FMT_IMX461_REQ_SLOT8_OG30       161u /* Slot 8:  3920x2912 @ 30.22p (HMAX=798, VMAX=2986) */
-#define PRO_FMT_IMX461_REQ_S4_CROP_BASE     160u /* Slot 4:  10-bit 1:1 11776w (requires V_SIZE=2208 patch) */
-#define PRO_FMT_IMX461_CROP4K_VSIZE         2208u /* reg[0x0008]=0xA0, reg[0x0009]=0x08 -> 41.16 fps max */
-#define PRO_FMT_IMX461_CROP4K_OFF_X         3968u /* Topaz ISP center H-crop: (11776 - 3840) / 2 */
-#define PRO_FMT_IMX461_CROP4K_MAX_FPS_X100  3000u /* Hard IMX461 10-bit 2208-line ceiling <=30p */
-#define PRO_FMT_IMX461_REQ_SLOT16_85P       140u /* Slot 16: 3920w     @ 85.77p (HMAX=798, VMAX=1052) */
-#define PRO_FMT_IMX461_REQ_SLOT18_140P      204u /* Slot 18: 3920w     @ 140.1p (HMAX=798, VMAX=644)  */
+#define PRO_FMT_IMX461_REQ_S4_CROP_BASE     160u /* Legacy S04 reference, the crop helper uses S03 */
+#define PRO_FMT_IMX461_CROP4K_VSTART        0x0D17u /* 1273 + (6364 - 2208) / 2 */
+#define PRO_FMT_IMX461_CROP4K_VSIZE         2208u /* 2160 plus 24 rows per side */
+#define PRO_FMT_IMX461_CROP4K_OFF_X         3968u /* Center in padded 11776, optical origin unverified */
+#define PRO_FMT_IMX461_CROP4K_MAX_FPS_X100  3000u /* Experiment target, no measured cadence */
+#define PRO_FMT_IMX461_SLOT_TBL_ADDR        0x028DFC4Cu /* Master 25 x 255 x 8 B table (NEVER mutate!) */
+#define PRO_FMT_IMX461_SLOT_BYTES           2040u       /* 255 x {u32 reg, u32 val} */
+#define PRO_FMT_IMX461_SHADOW_BASE_ADDR     0x02FEDED0u /* 0x02FED698 + 0x838 RW shadow table */
+#define PRO_FMT_ES_SHUTTER_PURE_ES          3u          /* [r4+0x368] at 0x022EE280: 0=MS, 1/2=EFCS, 3=ES */
+#define PRO_FMT_THERMAL_THROTTLE_ADDR       0x038E6D44u /* u32 bitmask: 0 = cool / no overheat */
+#define PRO_FMT_IMX461_REQ_SLOT16_85P       140u /* S16, class 2, active rectangle 1553x583 */
+#define PRO_FMT_IMX461_REQ_SLOT18_140P      204u /* S18, class 5, active rectangle 3882x582 */
 
 /* Fixed .pro_shared_state tail (0x0089E000..0x0089E10F) — ZERO shift of v10.3-v10.6 symbols! */
 #define PRO_FMT_MOV_EXT_STATE_ADDR          0x0089E000u
-#define PRO_FMT_TAIL_VID_BR_MODE_ADDR       0x0089E100u /* 0 or 0x20..0x22 (500/600/720M under 0x40B) */
+#define PRO_FMT_MOV_DIAG_ADDR               0x0089E0B8u /* Appended after the original CoW rows */
+#define PRO_FMT_MOV_BUFFER_DIAG_ADDR        0x0089E0F0u
+#define PRO_FMT_TAIL_VID_BR_MODE_ADDR       0x0089E100u /* 0 or 0x20..0x24 (500/600/720/50/75M under 0x40B) */
 #define PRO_FMT_TAIL_MOV_PIX_MODE_ADDR      0x0089E101u /* 0 or 0x20..0x21 (4K 4:3 OG / 2.9K 4:3 under 0x406) */
 #define PRO_FMT_TAIL_MOV_FPS_MODE_ADDR      0x0089E102u /* 0 or 0x20..0x21 (75P / 120P under 0x408) */
 #define PRO_FMT_TAIL_MOV_FMT_MODE_ADDR      0x0089E103u /* 0 or 0x20..0x21 (MJPEG 4:2:2 / 12b RAW DNG 12b under 0x40D) */
@@ -221,13 +253,15 @@ static inline uint32_t pro_fmt_vui_from_vmode_vui(uint32_t vmode_vui) {
 #define PRO_FMT_JPEG_MAX_Q99                2u
 #define PRO_FMT_JPEG_ULTRA_HDR              3u
 #define PRO_FMT_JPEG_HLG_HIF                4u
-#define PRO_FMT_JPEG_Q99_HDR_HIF            5u
+#define PRO_FMT_JPEG_PQ_HIF            5u
 
-#define PRO_FMT_JPEG_Q98_INIT               48u
-#define PRO_FMT_JPEG_Q99_INIT               36u
-#define PRO_FMT_JPEG_ULTRA_LIMIT_BYTES      (35u * 1024u * 1024u) /* 36,700,160 B (< 36 MiB) */
-#define PRO_FMT_JPEG_MIN_STILL_W            4000u
-#define PRO_FMT_JPEG_MIN_STILL_H            1480u
+/* Table step = max(1, base * seed >> 10), so a SMALLER seed is finer. The base is the usual JPEG
+ * table, so 41 is its 4 percent (quality 98) and 20 its 2 percent (quality 99). Stock uses 31 for
+ * SUPER FINE, 80 for FINE and 200 for NORMAL: about 98.5, 96 and 90. */
+#define PRO_FMT_JPEG_Q98_INIT               41u
+#define PRO_FMT_JPEG_Q99_INIT               20u
+#define PRO_FMT_JPEG_PRIMARY                0x03ADFD7Cu   /* 80 bytes per picture size */
+#define PRO_FMT_JPEG_SECONDARY              0x03ADF2FCu   /* 48 bytes per picture size */
 #define PRO_FMT_JPEG_COW_SLOTS              8u
 #define PRO_FMT_MOV_ROW_COW_SLOTS           2u /* Power-of-2 ring inside 256 B tail @ 0x0089E000 */
 
@@ -279,13 +313,10 @@ typedef struct {
 
     uint32_t vid_rc_cap_calls;
     uint32_t vid_rc_cap_overrides;
-    uint32_t vid_ee_apply_ok;
-    uint32_t vid_ee_apply_fail;
-    uint32_t vid_ee_restores;
-    uint32_t vid_ee_br_saved;
-    uint32_t vid_ee_vui_saved;
-    uint32_t vid_ee_active_tier;
-    uint32_t vid_ee_active_vui;
+    uint32_t clip_tags_encoder;     /* clips whose encoder got our tags */
+    uint32_t clip_tags_header;      /* header boxes that got our tags */
+    uint32_t clip_tags_last;        /* the log choice of the last such clip */
+    uint32_t clip_tags_unused[4];   /* keeps the fields below in place */
 
     uint32_t jpeg_param_calls;
     uint32_t jpeg_cow_applied;
@@ -300,7 +331,7 @@ typedef struct {
     uint8_t  override_active;   /* 1=use manual open_gate/high_fps below; 0=read menu */
     uint8_t  open_gate_mode;    /* PRO_FMT_OG_* */
     uint8_t  high_fps_mode;     /* PRO_FMT_HFPS_* */
-    uint8_t  crop4k_s4_armed;   /* 1 only once SPI4 V_SIZE=2208 patch for S4 is armed */
+    uint8_t  crop4k_s4_armed;   /* Legacy field name for manual S03 shadow tests */
 } ProFmtMovieExtManualCfg;
 
 typedef struct {
@@ -322,6 +353,35 @@ typedef struct {
     uint8_t raw[64];
 } ProFmtMovRow64;
 
+/* Worst full-pitch byte shortfalls across the stock movie rings. An unknown
+ * layout has UINT32_MAX in the affected field. No addresses are published. */
+typedef struct {
+    uint32_t flags;
+    uint32_t raw_shortfall;
+    uint32_t processing_shortfall;
+    uint32_t output_shortfall;
+} ProFmtMovieBufferAudit;
+
+/* Independent last observations, not a per-frame snapshot. All fields are
+ * aligned words so a diagnostic reader can sample each one atomically. */
+typedef struct {
+    uint32_t rejected_requests;
+    uint32_t fallback_calls;
+    uint32_t last_rejection; /* og | (hf << 8) | (reason bits << 16) */
+    uint32_t sensor_request;
+    uint32_t encoder_wh;    /* width | (height << 16) */
+    uint32_t encoder_fps100;
+    uint32_t mve_fps_q16;
+    uint32_t row_selectors; /* high-speed flag, res, aspect, rate, low byte first */
+    uint32_t movie_clock;
+    uint32_t video_clock;
+    uint32_t sample_delta;
+    uint32_t samples_per_chunk;
+    uint32_t audio_samples_per_chunk;
+    uint32_t recorder_selectors; /* ctx+0x8E2 | (ctx+0x8E3 << 8) */
+    ProFmtMovieBufferAudit buffers;
+} ProFmtMovieDiagnostics;
+
 /* Lifecycle & Config */
 extern ProFmtTelemetry g_fmt_telem;
 void pro_format_hooks_init(void);
@@ -331,23 +391,41 @@ void pro_format_hooks_set_movie_ext_cfg(const ProFmtMovieExtManualCfg *cfg);
 void pro_format_hooks_clear_movie_ext_cfg(void);
 const ProFmtTelemetry *pro_format_hooks_telemetry(void);
 const ProFmtMovieExtTelem *pro_format_hooks_movie_ext_telemetry(void);
+const ProFmtMovieDiagnostics *pro_format_movie_diagnostics(void);
+
+/* Zero means the stock path can accept the request. The menu calls check_request
+ * on commit to record a rejection. Predicates use the side-effect-free query. */
+uint32_t pro_format_movie_reject_reason(uint32_t og, uint32_t hf);
+uint32_t pro_format_movie_check_request(uint32_t og, uint32_t hf);
+
+#ifdef PRO_FEATURE_TESTS
+/* Static geometry and rejection bits only. Never queries or changes gate
+ * readiness, the pool directory, configuration or recording diagnostics. */
+typedef struct {
+    uint32_t target_wh, active_wh, request;
+} ProFmtMovieStaticCandidate;
+uint32_t pro_format_movie_static_candidate(uint32_t og, uint32_t hf,
+                                            ProFmtMovieStaticCandidate *info);
+#endif
+
+/* Offline candidate only. A coherent row does not arm any sensor or recorder. */
+uint32_t pro_format_movie_prepare_row(ProFmtMovRow64 *out, const uint8_t *stock_row64,
+                                      uint32_t og, uint32_t hf);
 
 /* 1. LSRAW post-cfg hook (called by gfx_pro_tramp_lsraw_cfg after stock 0x02297B64) */
-void gfx_pro_lsraw_post_cfg_hook(void *ctx, uint32_t is_lossless, ProFmtLsrawDesc *desc);
+void gfx_pro_lsraw_post_cfg_hook(void *ctx, uint32_t stock_lossy, ProFmtLsrawDesc *desc);
 
 /* 2. Video 4K RC cap hook (called by gfx_pro_tramp_vid_rc_cap_4k @ 0x0233B60C) */
 uint32_t gfx_pro_vid_rc_cap_4k_hook(void);
 
-/* 2b. Safe RW SDRAM EEPROM Mirror Bitrate & VUI Switcher (ZERO flash/BKUP writes) */
-uint32_t pro_format_vid_ee_sync_mirror(uint8_t *eeprom_mirror, uint32_t mirror_size);
-uint32_t pro_format_vid_ee_sync(void);
-uint32_t pro_format_vid_ee_restore_mirror(uint8_t *eeprom_mirror, uint32_t mirror_size);
-uint32_t pro_format_vid_ee_restore(void);
+/* 2b. Colour tags of a log clip. 0 = no log curve, stock uses its own. */
+uint32_t gfx_pro_clip_tags_encoder(uint32_t dst[3]);
+uint32_t gfx_pro_clip_tags_header(uint8_t *box, uint32_t code);
 
-/* 3. Pro JPEG Q98/Q99 CoW hooks (called by trampolines @ 0x0233C4E0 & 0x0233C7DC) */
-uint32_t gfx_pro_jpeg_rc_cow_hook(uint32_t width,
-                                  uint32_t height,
-                                  ProFmtJpegRcParam20 **out_param);
+/* 3. JPEG profile selection and the legacy thumbnail pass-through. */
+uint32_t gfx_pro_jpeg_rc_cow_hook(uint32_t selector, uint32_t width, uint32_t height,
+                                  uint32_t image_class, uint32_t quality,
+                                  ProFmtJpegRcParam20 **out_param, const void *secondary);
 uint32_t gfx_pro_jpeg_hard_cap_hook(const ProFmtJpegRcParam20 *param,
                                     uint32_t stock_limit_bytes);
 
@@ -364,14 +442,30 @@ uint32_t gfx_pro_mov_wh_hook(uint32_t is_height,
 void gfx_pro_imx461_mode_set_hook(uint8_t *sensor_req);
 uint32_t pro_format_get_file_format_mode(void);
 void pro_format_crop4k_set_s4_armed(uint8_t armed);
+/* out_req_id identifies the source table. Only the 4K movie requests
+ * 91..110 are eligible to receive the experimental shadow. */
 uint32_t pro_format_crop4k_get_sensor_cfg(uint8_t *out_req_id,
                                           uint16_t *out_vsize,
                                           uint16_t *out_off_x);
 
+/* 5. v12.9 Uninstalled sensor experiments */
+uint32_t pro_format_imx461_apply_crop4k_shadow(uint32_t req_id,
+                                               uint32_t *shadow_base,
+                                               const uint32_t *s03_src);
+void gfx_pro_imx461_shadow_patch_hook(uint32_t req_id);
+uint32_t gfx_pro_still_req_select_hook(uint32_t stock_req_id,
+                                       const void *ctx,
+                                       uint32_t is_movie);
+uint32_t gfx_pro_es_fps_timer_hook(uint32_t stock_ms,
+                                   uint32_t shutter_type,
+                                   uint32_t thermal_flags);
+
 #if defined(__arm__)
 void gfx_pro_tramp_lsraw_cfg(void);
 void gfx_pro_tramp_vid_rc_cap_4k(void);
-void gfx_pro_tramp_jpeg_rc_param_get(void);
+uint32_t gfx_pro_tramp_jpeg_rc_param_get(uint32_t selector, uint32_t width, uint32_t height,
+                                          uint32_t image_class, uint32_t quality, uint32_t aux,
+                                          ProFmtJpegRcParam20 **primary, void **secondary, void **flags);
 void gfx_pro_tramp_jpeg_hard_cap(void);
 void gfx_pro_tramp_vid_bitrate_bps(void);
 void gfx_pro_tramp_vid_rc_cap_fhd(void);
@@ -381,6 +475,9 @@ void gfx_pro_tramp_mov_mve_fps(void);
 void gfx_pro_tramp_mov_wh_width(void);
 void gfx_pro_tramp_mov_wh_height(void);
 void gfx_pro_tramp_imx461_mode_set(void);
+void gfx_pro_tramp_imx461_shadow_patch(void);
+void gfx_pro_tramp_still_req_select(void);
+void gfx_pro_tramp_es_fps_timer(void);
 uint32_t gfx_pro_format_hooks_get_hooks(ProFmtHookDesc *out_hooks, uint32_t max_hooks);
 #endif
 

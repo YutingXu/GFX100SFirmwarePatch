@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S Pro Firmware Suite — Physical Fn Custom Bindings, Minimalist Programmable
  * Bulb Timer (1s - 999m), Hyperfocal Snap Focus (Hyperfocal Fastshot), 3-Arrow
@@ -51,6 +52,16 @@ typedef uint64_t u64;
 #define PRO_FN_ID_COUNT              9u
 #define PRO_FN_ID_MAX                (PRO_FN_ID_BASE + PRO_FN_ID_COUNT - 1u) /* 108 */
 #define PRO_FN_SAFE_HIGH_BASE        110u
+#define PRO_FN_ID_SCREENSHOT         119u /* Strictly above stock 0..109 & Pro 110..118 */
+#define PRO_FN_SCREENSHOT_DEFAULT_SLOT 1u /* Fn1 (dgrp 0x43D, top shutter-side button) */
+
+enum {
+    PRO_SCR_MENU_OFF           = 0u, /* PRO_MENU_PRO_FN_SHORTCUTS = 0: stock passthrough */
+    PRO_SCR_MENU_SCREENSHOT_FN = 1u, /* Bind Fn1 (slot 1) -> Screenshot to A:\SCR_XXXX.BMP */
+    PRO_SCR_MENU_THEME         = 2u,
+    PRO_SCR_MENU_STARLIGHT     = 3u,
+    PRO_SCR_MENU_SURROUND      = 4u
+};
 
 enum {
     PRO_FN_ID_LIVE_ND          = 100u, /* Cycle Software Live ND (OFF -> ND2..ND128) */
@@ -58,7 +69,7 @@ enum {
     PRO_FN_ID_BULB_TIMER       = 102u, /* Start / stop Minimalist Programmable Bulb Timer */
     PRO_FN_ID_GLASS_EFFECT     = 103u, /* Toggle frosted smoked-glass translucent menu */
     PRO_FN_ID_STARLIGHT_MODE   = 104u, /* Toggle Starlight EVF + Red Night Theme 3 */
-    PRO_FN_ID_EL_ZONE_SCOPES   = 105u, /* Cycle EL Zone / Waveform / Vectorscope / All Scopes */
+    PRO_FN_ID_CINEMA_SCOPES    = 105u, /* Step through the CINEMA SCOPES choices */
     PRO_FN_ID_FOCUS_POINT_DISP = 106u, /* Toggle 3-Arrow MF Guide / Focus Point HUD */
     PRO_FN_ID_IBIS_AUTO_LEVEL  = 107u, /* Toggle IBIS Optical Auto-Horizon (0.00 deg) */
     PRO_FN_ID_SURROUND_VIEW    = 108u  /* Cycle Pro Surround View (XPan/3:4/1:1/Scope/RF) */
@@ -99,10 +110,10 @@ typedef struct {
     u8  bulb_timer_active;     /* 0=IDLE, 1=ARMED/EXPOSING */
     u8  glass_effect_on;       /* 0=OFF, 1=ON */
     u8  starlight_mode_on;     /* 0=OFF, 1=ON */
-    u8  scopes_mode;           /* 0=OFF, 1=EL ZONE, 2=WAVEFORM, 3=VECTORSCOPE, 4=ALL */
+    u8  scopes_mode;           /* 0..7, as in the CINEMA SCOPES row */
     u8  focus_guide_on;        /* 0=OFF, 1=3-ARROW MF GUIDE */
     u8  ibis_auto_level_on;    /* 0=OFF, 1=ON */
-    u8  surround_view_mode;    /* 0=OFF, 1=65:24, 2=3:4, 3=1:1, 4=2.39:1, 5=Rangefinder RF */
+    u8  surround_view_mode;    /* Native SURROUND VIEW value 0..8 */
     u8  rec_tally_active;      /* 0=OFF, 1=RECORDING (4px Red Tally Border) */
     u16 dispatch_count;        /* Telemetry counter */
 } ProFnState;
@@ -142,7 +153,7 @@ u32 gfx_pro_fn_extend_menu_list(
 
 #define PRO_BULB_MIN_SEC        1u
 #define PRO_BULB_MAX_SEC        59940u  /* 999 min 00 sec */
-#define PRO_BULB_DIM_AFTER_MS   5000u   /* Auto-dim main screen after 5 s (X2D anti-heat/light) */
+#define PRO_BULB_DIM_AFTER_MS   5000u   /* Auto-dim main screen after 5 s (less heat and light) */
 #define PRO_BULB_WAKE_BEFORE_MS 2000u   /* Auto-wake main screen 2 s before completion */
 
 enum {
@@ -303,6 +314,52 @@ u32 gfx_pro_rec_tally_draw_osd_abgr(
     u32 rec_elapsed_sec,
     u8  blink_phase,       /* 0 or 1 for REC dot blink */
     u8  starlight_mode
+);
+
+/* ============================================================================
+ * 4. Screenshot to SD Card (`A:\SCR_0001.BMP`, uncompressed 24-bit BGR)
+ * ============================================================================ */
+
+#define PRO_SCR_MAX_W                1280u
+#define PRO_SCR_MAX_H                960u
+#define PRO_SCR_MAX_VID_W            2048u
+#define PRO_SCR_MAX_VID_H            1536u
+#define PRO_SCR_MAX_INDEX            9999u
+
+typedef struct {
+    const u32 *osd_abgr;         /* XP4 ABGR8888: byte0=A, byte1=B, byte2=G, byte3=R */
+    u32        osd_w;
+    u32        osd_h;
+    u32        osd_stride_px;
+    const u8  *vid_yycbcr;       /* Optional XP4 YyCbCr422: [Y0, Y1, Cb, Cr] */
+    u32        vid_w;
+    u32        vid_h;
+    u32        vid_stride_bytes;
+    u32        vid_active;       /* 1 if Live View / Playback video plane is active */
+} ProScreenshotPlane;
+
+typedef struct {
+    u32 (*open_fn)(const char *path, u32 mode);
+    i32 (*write_fn)(u32 fh, u32 len, const void *buf);
+    i32 (*close_fn)(u32 fh);
+    void (*sleep_ms_fn)(u32 ms);
+    u8 *buf;          /* larger work memory, or 0 for the small one of our own */
+    u32 buf_bytes;
+} ProScreenshotFsOps;
+
+void gfx_pro_screenshot_format_path(u32 idx, char out[16]);
+u32  gfx_pro_screenshot_write_bmp(
+    const ProScreenshotPlane *src,
+    const char *path,
+    const ProScreenshotFsOps *fs
+);
+u32  gfx_pro_screenshot_to_sd(void);
+u32  gfx_pro_fn_tramp_eval_state(
+    ProFnState *st,
+    u32 menu_val,
+    u32 btn_slot,
+    u32 stock_func_id,
+    ProFnDispatchResult *out
 );
 
 #ifdef __cplusplus

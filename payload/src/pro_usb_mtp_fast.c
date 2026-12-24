@@ -1,4 +1,9 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #include "pro_usb_mtp_fast.h"
+#include "pro_native_menus.h"
+#ifdef PRO_USB_DIAGNOSTICS
+#include "pro_usb_diag.h"
+#endif
 
 #if defined(__arm__) && defined(__clang__)
 #define PRO_MTPF_NO_NEON __attribute__((target("no-neon,no-d32")))
@@ -65,6 +70,17 @@ uint32_t gfx_pro_mtp_fast_tune_dwc3_safe(ProMtpFastEngine *eng,
     return applied;
 }
 
+/* Reject wrapping ranges and aliases, including a header within a DMA slot. */
+static uint32_t mtpf_disjoint(uint64_t a, uint32_t n, uint64_t b, uint32_t m) {
+    return a && b && a+n > a && b+m > b && (a+n <= b || b+m <= a);
+}
+
+static uint64_t mtpf_next_ticket(void) {
+    /* Reinitializing an engine must not restart its ticket sequence. */
+    static uint64_t sequence;
+    return __atomic_add_fetch(&sequence, 1u, __ATOMIC_RELAXED);
+}
+
 PRO_MTPF_NO_NEON
 uint32_t gfx_pro_mtp_fast_begin(ProMtpFastEngine *eng,
                                 uint64_t buf0_pa,
@@ -84,7 +100,17 @@ uint32_t gfx_pro_mtp_fast_begin(ProMtpFastEngine *eng,
         (buf1_pa & (uint64_t)(PRO_MTP_FAST_ALIGN_BYTES - 1u)) != 0u) {
         return 1u;
     }
-    if (chunk_bytes == 0u || chunk_bytes > PRO_MTP_FAST_CHUNK_8M) {
+    if (chunk_bytes == 0u || (chunk_bytes & 511u) || chunk_bytes > PRO_MTP_FAST_CHUNK_8M ||
+        file_bytes > UINT64_MAX - PRO_PTP_HEADER_BYTES ||
+        (buf0_va && buf0_va > UINTPTR_MAX - chunk_bytes) ||
+        (buf1_va && buf1_va > UINTPTR_MAX - chunk_bytes) ||
+        (hdr_va && hdr_va > UINTPTR_MAX - PRO_PTP_HEADER_BYTES) ||
+        (buf0_va && buf1_va && !mtpf_disjoint(buf0_va, chunk_bytes, buf1_va, chunk_bytes)) ||
+        (buf0_va && hdr_va && !mtpf_disjoint(buf0_va, chunk_bytes, hdr_va, PRO_PTP_HEADER_BYTES)) ||
+        (buf1_va && hdr_va && !mtpf_disjoint(buf1_va, chunk_bytes, hdr_va, PRO_PTP_HEADER_BYTES)) ||
+        !mtpf_disjoint(buf0_pa, chunk_bytes, buf1_pa, chunk_bytes) ||
+        !mtpf_disjoint(buf0_pa, chunk_bytes, hdr_pa, PRO_PTP_HEADER_BYTES) ||
+        !mtpf_disjoint(buf1_pa, chunk_bytes, hdr_pa, PRO_PTP_HEADER_BYTES)) {
         return 1u;
     }
     gfx_pro_mtp_fast_reset(eng);
@@ -109,7 +135,7 @@ uint32_t gfx_pro_mtp_fast_begin(ProMtpFastEngine *eng,
 }
 
 PRO_MTPF_NO_NEON
-uint32_t gfx_pro_mtp_fast_pump(ProMtpFastEngine *eng,
+static uint32_t mtpf_pump_once(ProMtpFastEngine *eng,
                                const ProMtpFastIoOps *ops) {
     if (!eng || !ops || eng->active == 0u || eng->pp.aborted != 0u) {
         return 0u;
@@ -118,7 +144,7 @@ uint32_t gfx_pro_mtp_fast_pump(ProMtpFastEngine *eng,
     uint32_t launched = 0u;
 
     /* 1. Producer: issue up to one SD read into the next idle ping-pong slot. */
-    if (ops->sd_read_submit) {
+    if (ops->sd_read_submit && !mtpf_any_in_flight(eng->sd_in_flight)) {
         uint64_t off = 0u;
         uint32_t len = 0u;
         int32_t sd_slot = gfx_pro_mtp_pp_next_sd_read(&eng->pp, &off, &len);
@@ -128,6 +154,8 @@ uint32_t gfx_pro_mtp_fast_pump(ProMtpFastEngine *eng,
             if (ops->dcache_inv && eng->buf_va[s] != 0u && eng->pp.buf_pa[s] < 0x100000000ULL) {
                 ops->dcache_inv(eng->buf_va[s], len, ops->ctx);
             }
+            eng->pp.buf_len[s] = len; /* Exact requested length, including final short slot. */
+            eng->sd_ticket[s] = mtpf_next_ticket();
             eng->sd_in_flight[s] = 1u;
             eng->stats.sd_submits += 1u;
             int32_t rc = ops->sd_read_submit(s, off, len, eng->pp.buf_pa[s], ops->ctx);
@@ -143,20 +171,22 @@ uint32_t gfx_pro_mtp_fast_pump(ProMtpFastEngine *eng,
     }
 
     /* 2. Consumer: submit next READY slot in strict FIFO order to DWC3 Bulk IN. */
+    if (!eng->active) return launched;
     if (ops->usb_tx_submit && mtpf_any_in_flight(eng->usb_in_flight) == 0u) {
-        GfxProDwc3Trb trbs[PRO_MTP_FAST_TRB_BATCH_MAX];
+        GfxProDwc3Trb *trbs = eng->trbs;
         uint32_t usb_slot = 0u;
         uint32_t n_trbs = gfx_pro_mtp_pp_next_usb_trbs(&eng->pp, trbs, &usb_slot);
         if (n_trbs > 0u && usb_slot <= 1u) {
             /* Clean 12 B PTP header if it resides in cached lower SDRAM. */
             if (ops->dcache_clean && eng->hdr_va != 0u && eng->pp.hdr_pa < 0x100000000ULL &&
-                n_trbs >= 2u && trbs[0].size == PRO_PTP_HEADER_BYTES) {
+                eng->stats.usb_submits == 0u && trbs[0].size == PRO_PTP_HEADER_BYTES) {
                 ops->dcache_clean(eng->hdr_va, PRO_PTP_HEADER_BYTES, ops->ctx);
             }
             /* Count ZLP TRB when appended as trailing 0-byte NORMAL TRB. */
             if (trbs[n_trbs - 1u].size == 0u) {
                 eng->stats.zlps_emitted += 1u;
             }
+            eng->usb_ticket[usb_slot] = mtpf_next_ticket();
             eng->usb_in_flight[usb_slot] = 1u;
             eng->stats.usb_submits += 1u;
             eng->stats.trbs_emitted += n_trbs;
@@ -182,17 +212,56 @@ uint32_t gfx_pro_mtp_fast_pump(ProMtpFastEngine *eng,
     return launched;
 }
 
+/* Inline completions request another pass. This keeps stack use bounded
+ * for synchronous SD and USB implementations, including multi-GiB files. */
+PRO_MTPF_NO_NEON
+uint32_t gfx_pro_mtp_fast_pump(ProMtpFastEngine *eng, const ProMtpFastIoOps *ops) {
+    if (!eng || !eng->active || !ops) return 0u;
+    if (eng->pumping) {
+        eng->repump = 1u;
+        return 0u;
+    }
+    if (!ops->usb_tx_submit || (eng->pp.total_file_bytes && !ops->sd_read_submit)) {
+        ++eng->stats.errors;
+        gfx_pro_mtp_fast_abort(eng);
+        return 0u;
+    }
+    eng->pumping = 1u;
+    uint32_t launched = 0u;
+    do {
+        eng->repump = 0u;
+        launched += mtpf_pump_once(eng, ops);
+    } while (eng->active && eng->repump);
+    eng->pumping = 0u;
+    return launched;
+}
+
+PRO_MTPF_NO_NEON
+void gfx_pro_mtp_fast_sd_ack(ProMtpFastEngine *eng, uint32_t slot, uint64_t ticket,
+                              uint32_t bytes_read, int32_t status, const ProMtpFastIoOps *ops) {
+    if (eng && slot < 2u && eng->sd_ticket[slot] == ticket)
+        gfx_pro_mtp_fast_on_sd_done(eng, slot, bytes_read, status, ops);
+}
+
+PRO_MTPF_NO_NEON
+void gfx_pro_mtp_fast_usb_ack(ProMtpFastEngine *eng, uint32_t slot, uint64_t ticket,
+                               int32_t status, const ProMtpFastIoOps *ops) {
+    if (eng && slot < 2u && eng->usb_ticket[slot] == ticket)
+        gfx_pro_mtp_fast_on_usb_done(eng, slot, status, ops);
+}
+
 PRO_MTPF_NO_NEON
 void gfx_pro_mtp_fast_on_sd_done(ProMtpFastEngine *eng,
                                  uint32_t slot,
                                  uint32_t bytes_read,
                                  int32_t status,
                                  const ProMtpFastIoOps *ops) {
-    if (!eng || slot > 1u) {
+    if (!eng || slot > 1u || !eng->sd_in_flight[slot]) {
         return;
     }
     eng->sd_in_flight[slot] = 0u;
-    if (status != 0 || eng->pp.aborted != 0u) {
+    if (!eng->active) return;
+    if (status != 0 || bytes_read != eng->pp.buf_len[slot] || eng->pp.aborted != 0u) {
         eng->stats.errors += 1u;
         eng->pp.aborted = 1u;
         eng->active = 0u;
@@ -209,11 +278,12 @@ void gfx_pro_mtp_fast_on_usb_done(ProMtpFastEngine *eng,
                                   uint32_t slot,
                                   int32_t status,
                                   const ProMtpFastIoOps *ops) {
-    if (!eng || slot > 1u) {
+    if (!eng || slot > 1u || !eng->usb_in_flight[slot]) {
         return;
     }
     uint32_t chunk_len = eng->pp.buf_len[slot];
     eng->usb_in_flight[slot] = 0u;
+    if (!eng->active) return;
     if (status != 0 || eng->pp.aborted != 0u) {
         eng->stats.errors += 1u;
         eng->pp.aborted = 1u;
@@ -238,10 +308,12 @@ void gfx_pro_mtp_fast_abort(ProMtpFastEngine *eng) {
     }
     eng->pp.aborted = 1u;
     eng->active = 0u;
-    eng->sd_in_flight[0] = 0u;
-    eng->sd_in_flight[1] = 0u;
-    eng->usb_in_flight[0] = 0u;
-    eng->usb_in_flight[1] = 0u;
+}
+
+PRO_MTPF_NO_NEON
+uint32_t gfx_pro_mtp_fast_is_quiescent(const ProMtpFastEngine *eng) {
+    return eng && !eng->active && !eng->pumping &&
+           !mtpf_any_in_flight(eng->sd_in_flight) && !mtpf_any_in_flight(eng->usb_in_flight);
 }
 
 PRO_MTPF_NO_NEON
@@ -257,83 +329,73 @@ uint32_t gfx_pro_mtp_fast_is_done(const ProMtpFastEngine *eng) {
  * ========================================================================= */
 
 ProMtpFastHookTelem g_pro_mtp_fast_hook_telem;
-static ProMtpFastEngine g_mtp_fast_live_eng;
-static uint64_t g_mtp_fast_arena_pa[2];
+/* 2.13 RAM: mov r2,#4 at 021A9E0C; movt r2,#0x42 at 021A9E10;
+ * str r2,[r3,#-0x8ff] at 021A9E14 (DCFG). Only change NumP during
+ * stock initialization. No DMA ownership changes, no live MMIO writes. */
+uint32_t gfx_pro_mtp_dcfg_value(uint32_t option) {
+    if (option != 1u) return PRO_DWC3_DCFG_STOCK_VAL;
+    return (PRO_DWC3_DCFG_STOCK_VAL & ~PRO_DWC3_DCFG_NUMP_MASK) |
+           (PRO_DWC3_DCFG_TUNED_NUMP << PRO_DWC3_DCFG_NUMP_SHIFT);
+}
 
 #if defined(__arm__)
-PRO_MTPF_NO_NEON
-static uint32_t mtpf_hw_rd32(uint32_t addr, void *ctx) {
-    (void)ctx;
-    return *(volatile const uint32_t *)(uintptr_t)addr;
+__attribute__((used)) static uint32_t mtpf_dcfg_init(void) {
+#ifdef PRO_USB_DIAGNOSTICS
+    pro_usb_diag_init_sample();
+#endif
+    /* USB init can precede the first menu. Do not initialize menus here. */
+    uint32_t option = 0u;
+    if (__atomic_load_n(&g_pro_menu_state.magic, __ATOMIC_ACQUIRE) == PRO_MENU_STATE_MAGIC)
+        option = __atomic_load_n(&g_pro_menu_state.values[PRO_MENU_USBC_TETHER_UVC], __ATOMIC_ACQUIRE);
+    return gfx_pro_mtp_dcfg_value(option);
 }
 
-PRO_MTPF_NO_NEON
-static void mtpf_hw_wr32(uint32_t addr, uint32_t val, void *ctx) {
-    (void)ctx;
-    *(volatile uint32_t *)(uintptr_t)addr = val;
+__attribute__((naked)) PRO_MTPF_NO_NEON
+void gfx_pro_tramp_mtp_dcfg_init(void) {
+    __asm__ volatile(
+        "push {r0, r1, r3, r4, r12, lr}\n"
+        "mrs r4, apsr\n"
+        "bl mtpf_dcfg_init\n"
+        "mov r2, r0\n"
+        "msr apsr_nzcvq, r4\n"
+        "pop {r0, r1, r3, r4, r12, lr}\n"
+        "ldr pc, [pc, #-4]\n"
+        ".word 0x021A9E14\n"
+    );
 }
+#else
+void gfx_pro_tramp_mtp_dcfg_init(void) {}
 #endif
 
 PRO_MTPF_NO_NEON
 uint32_t gfx_pro_mtp_fast_arm_arena(uint64_t buf0_pa,
                                     uint64_t buf1_pa,
                                     uint32_t chunk_bytes) {
-    if (buf0_pa == 0u || buf1_pa == 0u) {
-        return 1u;
-    }
-    if ((buf0_pa & (uint64_t)(PRO_MTP_FAST_ALIGN_BYTES - 1u)) != 0u ||
-        (buf1_pa & (uint64_t)(PRO_MTP_FAST_ALIGN_BYTES - 1u)) != 0u) {
-        return 1u;
-    }
-    if (chunk_bytes != PRO_MTP_FAST_CHUNK_4M && chunk_bytes != PRO_MTP_FAST_CHUNK_8M) {
-        return 1u;
-    }
-    g_mtp_fast_arena_pa[0] = buf0_pa;
-    g_mtp_fast_arena_pa[1] = buf1_pa;
-    g_pro_mtp_fast_hook_telem.arena_chunk_bytes = chunk_bytes;
-    __atomic_store_n(&g_pro_mtp_fast_hook_telem.arena_armed, 1u, __ATOMIC_RELEASE);
-    return 0u;
+    (void)buf0_pa;
+    (void)buf1_pa;
+    (void)chunk_bytes;
+    /* The stock streamer never consumes either supplied PA. A size-only
+     * override would overrun its original allocation. Refuse registration. */
+    return 1u;
 }
 
 PRO_MTPF_NO_NEON
 void gfx_pro_mtp_fast_disarm_arena(void) {
     __atomic_store_n(&g_pro_mtp_fast_hook_telem.arena_armed, 0u, __ATOMIC_RELEASE);
     g_pro_mtp_fast_hook_telem.arena_chunk_bytes = 0u;
-    g_mtp_fast_arena_pa[0] = 0u;
-    g_mtp_fast_arena_pa[1] = 0u;
-}
-
-PRO_MTPF_NO_NEON
-static void mtpf_try_safe_dwc3_tune(void) {
-#if defined(__arm__)
-    const GfxProDwc3MmioOps ops = { mtpf_hw_rd32, mtpf_hw_wr32, (void *)0 };
-    (void)gfx_pro_mtp_fast_tune_dwc3_safe(
-        &g_mtp_fast_live_eng, PRO_DWC3_MMIO_BASE, &ops, 1u, 1u);
-#endif
 }
 
 PRO_MTPF_NO_NEON
 uint32_t gfx_pro_mtp_fast_chunk_size_hook(void) {
     __atomic_fetch_add(&g_pro_mtp_fast_hook_telem.chunk_setup_calls, 1u, __ATOMIC_RELAXED);
-    mtpf_try_safe_dwc3_tune();
-
-    uint32_t armed = __atomic_load_n(&g_pro_mtp_fast_hook_telem.arena_armed, __ATOMIC_ACQUIRE);
-    uint32_t chunk = PRO_MTP_FAST_STOCK_CHUNK;
-    if (armed != 0u) {
-        uint32_t c = g_pro_mtp_fast_hook_telem.arena_chunk_bytes;
-        if (c == PRO_MTP_FAST_CHUNK_4M || c == PRO_MTP_FAST_CHUNK_8M) {
-            chunk = c;
-        }
-    }
-    g_pro_mtp_fast_hook_telem.last_returned_chunk = chunk;
-    return chunk;
+    g_pro_mtp_fast_hook_telem.last_returned_chunk = PRO_MTP_FAST_STOCK_CHUNK;
+    return PRO_MTP_FAST_STOCK_CHUNK;
 }
 
 PRO_MTPF_NO_NEON
 void gfx_pro_mtp_fast_stream_start_hook(uint32_t chunk_bytes) {
     __atomic_fetch_add(&g_pro_mtp_fast_hook_telem.stream_start_calls, 1u, __ATOMIC_RELAXED);
     g_pro_mtp_fast_hook_telem.last_stream_chunk = chunk_bytes;
-    mtpf_try_safe_dwc3_tune();
 }
 
 PRO_MTPF_NO_NEON
@@ -341,10 +403,6 @@ void gfx_pro_mtp_fast_tx_done_hook(int32_t status) {
     __atomic_fetch_add(&g_pro_mtp_fast_hook_telem.tx_done_calls, 1u, __ATOMIC_RELAXED);
     if (status != 0) {
         __atomic_fetch_add(&g_pro_mtp_fast_hook_telem.tx_done_errors, 1u, __ATOMIC_RELAXED);
-    }
-    if (__atomic_load_n(&g_mtp_fast_live_eng.active, __ATOMIC_ACQUIRE) != 0u) {
-        uint32_t slot = (uint32_t)(g_mtp_fast_live_eng.pp.next_usb_slot & 1u);
-        gfx_pro_mtp_fast_on_usb_done(&g_mtp_fast_live_eng, slot, status, (void *)0);
     }
 }
 
@@ -368,10 +426,10 @@ void gfx_pro_tramp_mtp_chunk_setup(void) {
 __attribute__((naked)) PRO_MTPF_NO_NEON
 void gfx_pro_tramp_mtp_stream_start(void) {
     /* Replaces 0x021C35DC: push {r4-r11, lr} (0xE92D4FF0). aapcs_sym_order safe!
-     * Pushes 6 regs (24 B, 8-byte SP aligned); caller's [sp+12] chunk arg is now [sp+36]. */
+     * Pushes 6 regs (24 B, 8-byte SP aligned); caller's [sp+8] chunk arg is now [sp+32]. */
     __asm__ volatile(
         "push  {r0-r3, r12, lr}\n"
-        "ldr   r0, [sp, #36]\n"
+        "ldr   r0, [sp, #32]\n"
         "bl    gfx_pro_mtp_fast_stream_start_hook\n"
         "pop   {r0-r3, r12, lr}\n"
         "push  {r4-r11, lr}\n"

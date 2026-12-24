@@ -1,7 +1,7 @@
 /*
  * GFX100S (Firmware 2.13) DRAM-Preserving Soft-Sleep Engine (`pro_soft_sleep.c`)
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Strictly freestanding ARMv7 Cortex-A7 (`-mcpu=cortex-a7 -mfpu=vfpv4-d16
  * -mfloat-abi=softfp -marm -Os -ffreestanding -fno-builtin -Wall -Wextra -Werror`):
@@ -11,6 +11,12 @@
  */
 
 #include "pro_soft_sleep.h"
+#ifdef PRO_FEATURE_TESTS
+#include "pro_live_nd_dgo_hook.h"
+#endif
+#ifdef PRO_SHUTTER_TRACE
+#include "pro_shutter_release.h"
+#endif
 #include "pro_ab_slots.h"
 #ifndef PRO_SHARED_STATE
 #if defined(__arm__) && !defined(PRO_SS_HOST_TEST)
@@ -161,10 +167,7 @@ void gfx_pro_soft_sleep_stamp_toplcd_badge(uint8_t *fb_rot180)
  * Default Hardware Abstraction Layer (Live GFX100S v2.13 Silicon on ARMv7)
  * ========================================================================= */
 #if defined(__arm__) && !defined(PRO_SOFT_SLEEP_HOST_TEST)
-extern void gfx_pro_shutter_rail_s1_press_hw(uint32_t shutter_mode) __attribute__((weak));
-extern void gfx_pro_shutter_rail_s1_release_hw(void) __attribute__((weak));
-extern void gfx_pro_shutter_rail_gpio_off_hook(uint32_t pin, uint32_t level) __attribute__((weak));
-
+#ifdef PRO_SHUTTER_TRACE
 PRO_SS_TARGET
 static uint8_t ss_hw_is_still_shutter_ready(void)
 {
@@ -179,16 +182,7 @@ static uint8_t ss_hw_is_still_shutter_ready(void)
     }
     return 1u;
 }
-
-PRO_SS_TARGET
-static void ss_hw_shutter_rail_power_off(void)
-{
-    if (gfx_pro_shutter_rail_gpio_off_hook != NULL) {
-        gfx_pro_shutter_rail_gpio_off_hook(44u, 0u);
-    } else if (gfx_pro_shutter_rail_s1_release_hw != NULL) {
-        gfx_pro_shutter_rail_s1_release_hw();
-    }
-}
+#endif
 
 typedef int      (*ss_fw_int_void_fn)(void);
 typedef void     (*ss_fw_void_void_fn)(void);
@@ -249,13 +243,9 @@ static void ss_hw_read_snapshot(uint8_t apo_ui_mode, GfxProSoftSleepHwSnapshot *
     out->ui_submode_lock = *(volatile const uint8_t *)PRO_SS_FW_UI_SUBMODE_LOCK_ADDR;
     out->key_power_off_latched = *(volatile const uint8_t *)PRO_SS_FW_REASON_KEY_PWR_FLAG_ADDR;
 
-    /* Live SD card write / buffer-flush checks across SD Slot 1 & Slot 2 */
-    if (*(volatile const uint8_t *)PRO_SS_FW_CRD_STORING_SLOT1_ADDR != 0u ||
-        *(volatile const uint8_t *)PRO_SS_FW_CRD_STORING_SLOT2_ADDR != 0u ||
-        *(volatile const uint8_t *)PRO_SS_FW_CRD_STORING_MIR1_ADDR  != 0u ||
-        *(volatile const uint8_t *)PRO_SS_FW_CRD_STORING_MIR2_ADDR  != 0u) {
-        out->sd_write_active = 1u;
-    }
+    /* The former bytes are old/current bTargetChase4 backup values.
+     * A zero cannot establish that either slot has finished writing. */
+    out->sd_write_active = PRO_SS_SD_UNKNOWN;
 
     movie_sw = *(volatile const uint32_t *)PRO_SS_FW_MOVIE_SW_WORD_ADDR;
     last_scr = *(volatile const uint16_t *)PRO_SS_FW_LAST_SCR_NO_ADDR;
@@ -666,7 +656,7 @@ static void ss_cleanup_before_cold_shutdown(void)
 }
 
 PRO_SS_TARGET
-static void ss_wake_hardware(uint32_t wake_ev_id)
+static GfxProSoftSleepEventAction ss_wake_hardware(uint32_t wake_ev_id)
 {
     uint8_t need_toplcd_refresh = g_ss_stats.toplcd_refresh_pending;
     uint8_t target_mask = g_ss_stats.saved_panel_mask;
@@ -674,15 +664,21 @@ static void ss_wake_hardware(uint32_t wake_ev_id)
         target_mask = (uint8_t)PRO_SS_LCDEVF_TARGET_LCD;
     }
 
-    /* Clear sleeping state BEFORE requesting TSK_DOTLCD refresh so it draws live HUD */
+    /* 0x01252A40 returns the enqueue result for task 66. A rejected
+     * request leaves the saved target and ownership intact. Only a later
+     * wake input may retry. Never overwrite a concurrent cold shutdown. */
+    uint32_t expected = PRO_SS_STATE_SLEEPING;
+    if (g_ss_hal.lcdevf_set_power(target_mask, PRO_SS_LCDEVF_STATE_ON) != 0 ||
+        !__atomic_compare_exchange_n(&g_ss_state, &expected, PRO_SS_STATE_AWAKE, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return PRO_SS_EV_WAKE_REJECTED;
+    }
     g_ss_stats.toplcd_refresh_pending = 0u;
-    __atomic_store_n(&g_ss_state, (uint32_t)PRO_SS_STATE_AWAKE, __ATOMIC_RELEASE);
 
     if (g_ss_stats.studio_eco_owned != 0u) {
         g_ss_stats.studio_eco_owned = 0u;
         g_ss_hal.set_studio_eco(0);
     }
-    (void)g_ss_hal.lcdevf_set_power((uint32_t)target_mask, PRO_SS_LCDEVF_STATE_ON);
 
     if (need_toplcd_refresh != 0u) {
         g_ss_hal.request_toplcd_refresh();
@@ -694,6 +690,7 @@ static void ss_wake_hardware(uint32_t wake_ev_id)
     if (wake_ev_id == PRO_SS_EVT_KEY_S1) {
         g_ss_stats.wake_s1_count += 1u;
     }
+    return PRO_SS_EV_WAKE_PASSTHROUGH;
 }
 
 /* =========================================================================
@@ -759,13 +756,22 @@ GfxProSoftSleepApoAction gfx_pro_soft_sleep_handle_apo_timeout(uint8_t apo_ui_mo
     }
 
     /* 4. SD Card Sync, Capture, Movie & Sub-Dialog Busy Deferral */
-    if (snap.sd_write_active != 0u ||
+    if (snap.sd_write_active == 1u ||
         snap.movie_rec_active != 0u ||
         snap.ui_submode_lock != 0u ||
         snap.ui_mode_busy != 0u) {
         g_ss_stats.deferred_busy_count += 1u;
         g_ss_hal.rearm_apo_timer();
         return PRO_SS_APO_DEFERRED_BUSY;
+    }
+
+    /* A missing storage signal must neither enter custom sleep nor keep
+     * rearming APO forever. The stock handler owns the normal timeout. */
+    if (snap.sd_write_active != 0u) {
+        g_ss_stats.cold_passthrough_count += 1u;
+        g_ss_stats.last_bypass_reason = (uint8_t)PRO_SS_BYPASS_SD_UNKNOWN;
+        (void)g_ss_hal.call_stock_apo_handler(apo_ui_mode);
+        return PRO_SS_APO_PASSTHROUGH_COLD;
     }
 
     /*
@@ -783,10 +789,29 @@ GfxProSoftSleepApoAction gfx_pro_soft_sleep_handle_apo_timeout(uint8_t apo_ui_mo
     if (panel_mask == 0u) {
         panel_mask = (uint8_t)PRO_SS_LCDEVF_TARGET_LCD;
     }
+    /* The stock task accepts the OFF request before we claim sleep. A
+     * physical OFF or critical event during the call supersedes the timeout. */
+    uint32_t expected = PRO_SS_STATE_AWAKE;
+    if (!__atomic_compare_exchange_n(&g_ss_state, &expected, PRO_SS_STATE_ENTERING, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return PRO_SS_APO_SUPERSEDED;
+    }
+    int rc = g_ss_hal.lcdevf_set_power(PRO_SS_LCDEVF_TARGET_BOTH, PRO_SS_LCDEVF_STATE_OFF);
+    expected = PRO_SS_STATE_ENTERING;
+    if (rc != 0) {
+        if (!__atomic_compare_exchange_n(&g_ss_state, &expected, PRO_SS_STATE_AWAKE, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return PRO_SS_APO_SUPERSEDED;
+        }
+        g_ss_stats.cold_passthrough_count += 1u;
+        g_ss_stats.last_bypass_reason = (uint8_t)PRO_SS_BYPASS_PANEL_REJECTED;
+        (void)g_ss_hal.call_stock_apo_handler(apo_ui_mode);
+        return PRO_SS_APO_PASSTHROUGH_COLD;
+    }
+    if (__atomic_load_n(&g_ss_state, __ATOMIC_ACQUIRE) != PRO_SS_STATE_ENTERING) {
+        return PRO_SS_APO_SUPERSEDED;
+    }
     g_ss_stats.saved_panel_mask = panel_mask;
-
-    /* Turn OFF both Rear LCD + EVF panels & backlights via stock TSK_LCDEVF */
-    (void)g_ss_hal.lcdevf_set_power(PRO_SS_LCDEVF_TARGET_BOTH, PRO_SS_LCDEVF_STATE_OFF);
 
     /* Engage stock RECCONT live-view sensor/ISP power-save (`eStudioPowerSave`) in REC */
     g_ss_stats.studio_eco_owned = 0u;
@@ -797,12 +822,17 @@ GfxProSoftSleepApoAction gfx_pro_soft_sleep_handle_apo_timeout(uint8_t apo_ui_mo
         g_ss_stats.studio_eco_owned = 1u;
     }
 
-    /* Publish SLEEPING state BEFORE queuing thread-safe TSK_DOTLCD refresh (0x0124BF54) */
-    g_ss_stats.last_bypass_reason = (uint8_t)PRO_SS_BYPASS_NONE;
-    g_ss_stats.soft_sleep_enter_count += 1u;
+    /* Publish only fully initialized sleep state. If stock shutdown took
+     * priority inside the eco callback, release just our own eco request. */
     g_ss_stats.toplcd_refresh_pending =
         (uint8_t)(__atomic_load_n(&g_ss_cfg.show_toplcd_badge, __ATOMIC_ACQUIRE) != 0u);
-    __atomic_store_n(&g_ss_state, (uint32_t)PRO_SS_STATE_SLEEPING, __ATOMIC_RELEASE);
+    if (!__atomic_compare_exchange_n(&g_ss_state, &expected, PRO_SS_STATE_SLEEPING, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        ss_cleanup_before_cold_shutdown();
+        return PRO_SS_APO_SUPERSEDED;
+    }
+    g_ss_stats.last_bypass_reason = (uint8_t)PRO_SS_BYPASS_NONE;
+    g_ss_stats.soft_sleep_enter_count += 1u;
 
     if (g_ss_stats.toplcd_refresh_pending != 0u) {
         g_ss_hal.request_toplcd_refresh();
@@ -837,10 +867,7 @@ GfxProSoftSleepEventAction gfx_pro_soft_sleep_handle_ui_event(uint32_t *ev_id_in
      * ALWAYS passes straight through to stock cold power-off!
      */
     if (ev_id == PRO_SS_EVT_KEY_POWER || ev_id == PRO_SS_EVT_KEY_POWER_ALT) {
-#if defined(__arm__) && !defined(PRO_SOFT_SLEEP_HOST_TEST)
-        ss_hw_shutter_rail_power_off();
-#endif
-        if (cur_state == (uint32_t)PRO_SS_STATE_SLEEPING) {
+        if (cur_state == PRO_SS_STATE_SLEEPING || cur_state == PRO_SS_STATE_ENTERING) {
             g_ss_stats.physical_switch_off_count += 1u;
             g_ss_stats.last_bypass_reason = (uint8_t)PRO_SS_BYPASS_PHYSICAL_SWITCH;
             ss_cleanup_before_cold_shutdown();
@@ -854,9 +881,6 @@ GfxProSoftSleepEventAction gfx_pro_soft_sleep_handle_ui_event(uint32_t *ev_id_in
      * Shutdown Events ALWAYS pass straight through to `UI_MODE_FORCE_POWOFF`!
      */
     if (ev_id == PRO_SS_EVT_TO_BATTERY_END) {
-#if defined(__arm__) && !defined(PRO_SOFT_SLEEP_HOST_TEST)
-        ss_hw_shutter_rail_power_off();
-#endif
         g_ss_stats.critical_battery_off_count += 1u;
         g_ss_stats.last_bypass_reason = (uint8_t)PRO_SS_BYPASS_LOW_BATTERY;
         if (cur_state == (uint32_t)PRO_SS_STATE_SLEEPING) {
@@ -868,9 +892,6 @@ GfxProSoftSleepEventAction gfx_pro_soft_sleep_handle_ui_event(uint32_t *ev_id_in
     }
 
     if (ev_id == PRO_SS_EVT_TO_THERMAL_LIMIT) {
-#if defined(__arm__) && !defined(PRO_SOFT_SLEEP_HOST_TEST)
-        ss_hw_shutter_rail_power_off();
-#endif
         g_ss_stats.critical_thermal_off_count += 1u;
         g_ss_stats.last_bypass_reason = (uint8_t)PRO_SS_BYPASS_THERMAL_LIMIT;
         if (cur_state == (uint32_t)PRO_SS_STATE_SLEEPING) {
@@ -881,21 +902,8 @@ GfxProSoftSleepEventAction gfx_pro_soft_sleep_handle_ui_event(uint32_t *ev_id_in
         return PRO_SS_EV_COLD_OFF_CRITICAL;
     }
 
-    /* Fast path when awake: handle S1 rail pre-energize/release, zero interference otherwise. */
+    /* Stock owns the shutter and GPIOs in every mode, including during wake. */
     if (cur_state != (uint32_t)PRO_SS_STATE_SLEEPING) {
-#if defined(__arm__) && !defined(PRO_SOFT_SLEEP_HOST_TEST)
-        if (ev_id == PRO_SS_EVT_KEY_S1) {
-            if ((mod_flags & PRO_SS_MOD_KEY_RELEASE) != 0u) {
-                if (gfx_pro_shutter_rail_s1_release_hw != NULL) {
-                    gfx_pro_shutter_rail_s1_release_hw();
-                }
-            } else if (ss_hw_is_still_shutter_ready() != 0u) {
-                if (gfx_pro_shutter_rail_s1_press_hw != NULL) {
-                    gfx_pro_shutter_rail_s1_press_hw(0u);
-                }
-            }
-        }
-#endif
         return PRO_SS_EV_PASS_AWAKE;
     }
 
@@ -932,46 +940,27 @@ GfxProSoftSleepEventAction gfx_pro_soft_sleep_handle_ui_event(uint32_t *ev_id_in
         return PRO_SS_EV_IGNORE_WHILE_ASLEEP;
     }
 
-    /* Instant Wake 1: Shutter S1 half-press / S2 full-press -> Wake + Pass-Through! */
-    if (ev_id == PRO_SS_EVT_KEY_S1 || ev_id == PRO_SS_EVT_KEY_S2) {
-#if defined(__arm__) && !defined(PRO_SOFT_SLEEP_HOST_TEST)
-        if (ev_id == PRO_SS_EVT_KEY_S1 &&
-            ss_hw_is_still_shutter_ready() != 0u &&
-            gfx_pro_shutter_rail_s1_press_hw != NULL) {
-            gfx_pro_shutter_rail_s1_press_hw(0u);
-        }
-#endif
-        ss_wake_hardware(ev_id);
-        return PRO_SS_EV_WAKE_PASSTHROUGH;
-    }
-
-    /* Instant Wake 2: Playback button / VIEW MODE button -> Wake + Pass-Through! */
-    if (ev_id == PRO_SS_EVT_KEY_PLAY || ev_id == PRO_SS_EVT_KEY_EVF_LCD) {
-        ss_wake_hardware(ev_id);
-        return PRO_SS_EV_WAKE_PASSTHROUGH;
-    }
-
-    /* Instant Wake 3: EVF Eye Proximity Sensor (`44`) -> Wake + Pass-Through! */
-    if (ev_id == PRO_SS_EVT_KEY_EYE_SENSOR) {
-        if (g_ss_cfg.wake_on_eye_sensor != 0u) {
-            ss_wake_hardware(ev_id);
-            return PRO_SS_EV_WAKE_PASSTHROUGH;
-        }
+    if (ev_id == PRO_SS_EVT_KEY_EYE_SENSOR && !g_ss_cfg.wake_on_eye_sensor) {
         return PRO_SS_EV_IGNORE_WHILE_ASLEEP;
     }
 
-    /*
-     * Instant Wake 4: Any other physical button, joystick, Fn key, or command dial
-     * (`0x0001..0x00FF` or `0x2000..0x3FFF`).
-     */
+    /* Never deliver the wake key as a camera operation after a rejected
+     * display request. A separate key press may retry. */
     if ((ev_id >= 0x0001u && ev_id <= 0x00FFu) ||
         (ev_id >= 0x2000u && ev_id <= 0x3FFFu)) {
-        ss_wake_hardware(ev_id);
-        if (g_ss_cfg.swallow_non_s1_wake_key != 0u) {
+        GfxProSoftSleepEventAction action = ss_wake_hardware(ev_id);
+        if (action == PRO_SS_EV_WAKE_REJECTED) {
+            *ev_id_inout = PRO_SS_EVT_NONE;
+            return action;
+        }
+        if (g_ss_cfg.swallow_non_s1_wake_key != 0u &&
+            ev_id != PRO_SS_EVT_KEY_S1 && ev_id != PRO_SS_EVT_KEY_S2 &&
+            ev_id != PRO_SS_EVT_KEY_PLAY && ev_id != PRO_SS_EVT_KEY_EVF_LCD &&
+            ev_id != PRO_SS_EVT_KEY_EYE_SENSOR) {
             *ev_id_inout = PRO_SS_EVT_NONE;
             return PRO_SS_EV_WAKE_SWALLOW;
         }
-        return PRO_SS_EV_WAKE_PASSTHROUGH;
+        return action;
     }
 
     return PRO_SS_EV_IGNORE_WHILE_ASLEEP;
@@ -1016,9 +1005,24 @@ void gfx_pro_soft_sleep_ui_event_hook(void)
     uint32_t ev_id = ev_buf[0];
     uint32_t ev_sub = ev_buf[1];
     uint16_t mod_flags = *(volatile const uint16_t *)(PRO_SS_FW_UI_EVENT_BUF_ADDR + 8u);
+#ifdef PRO_SHUTTER_TRACE
+    /* Timestamp the first UI edge, before a possible wake. Never synthesize a press. */
+    if (ev_id == PRO_SS_EVT_KEY_S2 && (mod_flags & 0x0c00u) == 0u &&
+        ss_hw_is_still_shutter_ready()) {
+        gfx_pro_shutter_s2_observe();
+    }
+#endif
     GfxProSoftSleepEventAction act =
         gfx_pro_soft_sleep_handle_ui_event(&ev_id, ev_sub, mod_flags);
-    if (act == PRO_SS_EV_WAKE_SWALLOW) {
+#ifdef PRO_FEATURE_TESTS
+    /* DRIVE accepts cursor changes immediately. Only the real OK press
+     * while awake can confirm a previously qualified GND shot. */
+    if (ev_id == PRO_SS_EVT_KEY_EXE_OK && mod_flags == PRO_SS_MOD_KEY_PRESS &&
+        act == PRO_SS_EV_PASS_AWAKE &&
+        __atomic_load_n(&g_ss_state, __ATOMIC_ACQUIRE) == PRO_SS_STATE_AWAKE)
+        gfx_pro_lnd_dgo_confirm_live_gnd();
+#endif
+    if (act == PRO_SS_EV_WAKE_SWALLOW || act == PRO_SS_EV_WAKE_REJECTED) {
         ev_buf[0] = ev_id;
     } else if (act == PRO_SS_EV_PASS_AWAKE &&
                ev_id == PRO_SS_EVT_TO_STUDIO_ECO_START &&

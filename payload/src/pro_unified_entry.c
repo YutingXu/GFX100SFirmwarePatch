@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S Pro Mod — Unified Bootable SDRAM Firmware Dispatcher (`gfx100s_pro_mod.bin`, v3)
  *
@@ -59,7 +60,7 @@ u32 gfx_pro_mod_init(ProModConfig *cfg, void *preshot_ring, u32 imx_slot_table_a
         ok &= gfx_pro_verify_imx461_slot(imx_slot_table_addr, 21u, 0xB8u);
     }
 
-    /* Safe upper-SDRAM pool strictly 0x1_3000_0000..0x1_6000_0000 (disjoint from Playback/FS cache @ 0x1_0000_0000..0x1_3000_0000!) */
+    /* Sizes a ring on paper to show its frame count. Stock owns this memory: nothing may map or write it. */
     u32 ring_slot = (cfg->preshot_es_ring == 2) ? 3u : (cfg->preshot_es_ring == 3) ? 2u : 8u;
     u64 pool_bytes = cfg->preshot_pool_size ? (768ULL * 1024ULL * 1024ULL)
                                             : (512ULL * 1024ULL * 1024ULL);

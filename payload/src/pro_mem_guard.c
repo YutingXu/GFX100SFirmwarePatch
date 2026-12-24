@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * GFX100S 2.13 Compact Runtime Memory Guard Layer (`pro_mem_guard.c`)
  *
@@ -83,6 +84,18 @@ void gfx_pro_guard_init(void) {
     (void)guard_ensure_init(guard_telem_ptr());
 }
 
+/* Called only on the aligned slow path. Keep the boundary observation
+ * separate from the SP measured deeper inside gfx_pro_guard_hook_enter. */
+void gfx_pro_guard_lcdc1_realign(u32 incoming_sp) {
+    ProGuardTelem *t = guard_telem_ptr();
+    if (!guard_ensure_init(t)) return;
+    __atomic_store_n(&t->lcdc1_last_realign_sp, incoming_sp, __ATOMIC_RELAXED);
+    u32 prev = __atomic_fetch_add(&t->lcdc1_realign_count, 1u, __ATOMIC_RELAXED);
+    if ((prev & 63u) == 0u) {
+        gfx_pro_guard_clean_dcache(PRO_GUARD_TELEM_ADDR + 64u, 64u);
+    }
+}
+
 void gfx_pro_guard_hook_enter(u32 slot) {
     ProGuardTelem *t = guard_telem_ptr();
     if (!guard_ensure_init(t)) return;
@@ -117,7 +130,14 @@ void gfx_pro_guard_hook_enter(u32 slot) {
 
     /* Warn if SP is outside normal low-DRAM range or unaligned (< 8-byte AAPCS boundary for LDRD/VLDM).
      * Throttle D-cache clean to first warning and every 64th hit to avoid 60 Hz cache-clean storms. */
-    if (sp_val < 0x00040000u || sp_val >= PRO_DRAM_LOW_LIMIT || (sp_val & 7u) != 0u) {
+    u32 outside = sp_val < 0x00040000u || sp_val >= PRO_DRAM_LOW_LIMIT;
+    if (outside || (sp_val & 7u) != 0u) {
+        if (outside) {
+            __atomic_fetch_or(&t->stack_range_mask, 1u << slot, __ATOMIC_RELAXED);
+        }
+        if (sp_val & 7u) {
+            __atomic_fetch_or(&t->stack_alignment_mask, 1u << slot, __ATOMIC_RELAXED);
+        }
         u32 prev_warn = __atomic_fetch_add(&t->stack_warn, 1u, __ATOMIC_RELAXED);
         if (prev_warn == 0u || (prev_warn & 63u) == 0u) {
             changed = 1u;

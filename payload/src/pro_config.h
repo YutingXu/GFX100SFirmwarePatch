@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef GFX100S_PRO_CONFIG_H
 #define GFX100S_PRO_CONFIG_H
 

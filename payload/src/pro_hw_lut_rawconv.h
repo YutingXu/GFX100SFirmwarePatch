@@ -1,9 +1,9 @@
 /*
- * GFX100S Pro v0.1 — 0% CPU Hardware 3D LUT (RECC 0xFFF90000 + Live-View 0xFFF60000),
+ * GFX100S Pro v0.1 — Hardware 3D LUT (RECC 0xFFF90000 + Live-View 0xFFF60000),
  * 14-bit Wide Gamut C / OpenLog-14 Tone Stage, Streaming .cube/.cub Parser, and
  * Fast In-Camera RAW Conversion Preview & Ultra HDR / HLG .HIF Hook Glue.
  *
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: GPL-2.0-only
  *
  * Verified against GFX100S firmware v2.13 (stock v2.13 RAM):
  *   - 0x011D5E14 : stock_get_3d_lut_count(void) -> u32 (stock = 4 @ 0x01811C8C)
@@ -12,7 +12,8 @@
  *   - 0x0219907C : stock_film_sim_to_lut_id(const void *ctx, u32 is_liveview,
  *                                           u8 *out_bypass, u8 *out_lut_id)
  *                  NOTE: polarity verified in caller 0x02199404:
- *                        *out_bypass == 0 -> APPLY 3D LUT; *out_bypass != 0 -> DISABLE.
+ *                        *out_bypass == 0 copies the LUT, nonzero takes a transform path.
+ *   - 0x02199994 : stock_lut_enabled(const void *ctx, u32 is_liveview) -> u32
  *   - 0x011D1D10 : RECC Tone stage packer -> 0x029EA134 + slot*308
  *                  (+0x40 enable, +0x44 6w Q10 CCM, +0x5C 2w widths, +0x64/+0xA4/+0xE4 3x16w Bezier)
  *   - 0xFFF68300 : Live-View Tone CCM (6w Q10) + 0xFFF68400 (2w widths + 3x16w Bezier)
@@ -51,12 +52,15 @@ extern "C" {
 #define PRO_HWLUT_MAX_SLOTS             8u      /* Pro IDs 4..11 */
 #define PRO_HWLUT_TITLE_MAX             32u
 
-/* Matches gfx_pro_native_menus_get_film_sim_pro() 1:1 (0x20..0x23 -> 1..4) */
+/* Matches gfx_pro_native_menus_get_film_sim_pro() 1:1 (0x20..0x24 -> 1..5) */
 #define PRO_FSIM_PRO_NONE               0u
 #define PRO_FSIM_PRO_REALA_ACE          1u      /* slot 0 */
 #define PRO_FSIM_PRO_FORTE_CHROME       2u      /* slot 1 */
 #define PRO_FSIM_PRO_NOSTALGIC_PLUS     3u      /* slot 2 */
 #define PRO_FSIM_PRO_USER_CUBE          4u      /* slot 3 (fail-open if empty) */
+#define PRO_FSIM_PRO_NATURAL_COLOR      5u      /* slot 4 (IMX461 Natural Color) */
+#define PRO_FSIM_PRO_NATURAL            6u      /* film 0x24, all four stages */
+#define PRO_FSIM_PRO_NATURAL_REPRO      7u      /* film 0x25, all four stages */
 
 /* Stock hook targets */
 #define PRO_HWLUT_HOOK_GET_COUNT        0x011D5E14u
@@ -146,6 +150,7 @@ typedef enum {
 typedef enum {
     PRO_RAWCONV_EXPORT_STD_JPG   = 0u, /* Stock .JPG */
     PRO_RAWCONV_EXPORT_ULTRAHDR  = 1u, /* ISO 21496-1 Gain Map .JPG */
+    PRO_RAWCONV_EXPORT_PQ_HIF    = 4u, /* 10-bit BT.2100 PQ .HIF */
     PRO_RAWCONV_EXPORT_HLG_HIF   = 2u  /* 10-bit Rec.2100 HLG .HIF */
 } ProRawConvExportMode;
 
@@ -219,6 +224,7 @@ typedef struct {
     int32_t   dom_max_q16[3];           /* Default {65536, 65536, 65536} */
     int32_t   dom_inv_span_q16[3];      /* Computed once on first triplet */
     char      title[PRO_HWLUT_TITLE_MAX];
+    uint32_t  any_line;                 /* The first line may begin with a UTF-8 mark */
     char      line_buf[96];             /* Partial line carry across arbitrary feed chunks */
     uint32_t  line_len;
     uint8_t   line_overflow;
@@ -281,6 +287,7 @@ typedef struct {
     uint32_t bayer_cache_misses;
     uint32_t rc_retries_saved;
     uint32_t exports_completed;
+    ProRawConvExportCb pq_hif_cb;
 } ProRawConvState;
 
 /* ============================================================================
@@ -298,7 +305,7 @@ int32_t pro_rawconv_sync_buffer(void *addr, uint32_t len, uint32_t dir, ProCache
 uint32_t pro_hwlut_build_sd_path(char *out_path, uint32_t out_cap,
                                  const char *filename, uint32_t use_fallback);
 
-/* --- 2-Leaf 0% CPU HW 3D LUT Manager & Hooks --- */
+/* --- 2-Leaf HW 3D LUT Manager & Hooks --- */
 void pro_hwlut_mgr_init(ProHwLutManager *mgr,
                         ProStockFilmSimToLutFn stock_film_sim_fn,
                         ProStockReccTonePackFn stock_recc_tone_fn);
@@ -320,17 +327,12 @@ void pro_hwlut_film_sim_pro_route_hook(ProHwLutManager *mgr,
                                        uint8_t *out_bypass, uint8_t *out_lut_id,
                                        uint32_t film_sim_pro_mode);
 
-/*
- * Self-contained exact-ABI live hooks for GFX100S 2.13 (0% CPU XP4 HW 3D LUT!).
- * Compile with -DPRO_HWLUT_ENABLE_LIVE_HOOKS (adds 32 KiB .bss slot, dropped by
- * --gc-sections unless pinned/wired in build_unified_mod.py). Keeps default
- * standalone build at .data=0 / .bss=0 for bench_hw_lut_rawconv.py.
- *   - 0x011D5E14 (exp_orig 0xE52DB004): b gfx_pro_hwlut_live_get_count
- *   - 0x011D5DD0 (exp_orig 0xE52DB004): b gfx_pro_hwlut_live_get_ptr
- *   - 0x0219907C (exp_orig 0xE92D4BF0): b gfx_pro_hwlut_live_film_sim_to_lut
- * Reads gfx_pro_native_menus_get_film_sim_pro() (weak stub -> 0); routes
- * 1=OPEN REAL, 2=CHROMA PRO, 3=WARM NEG+ through lut_id=4; 0/4 -> stock.
- */
+/* Optional application-slot assets. */
+uint32_t gfx_pro_hwlut_has_user_cube(void);
+uint32_t gfx_pro_hwlut_cube_supported(void);
+uint32_t gfx_pro_hwlut_has_user_flog(void);
+uint32_t gfx_pro_hwlut_user_flog_vui(uint8_t *prim, uint8_t *xfer, uint8_t *mat);
+
 #if defined(PRO_HWLUT_ENABLE_LIVE_HOOKS) || defined(PRO_HWLUT_HOST_TEST)
 /* Zero-barrier relaxed telemetry struct (24 B, 6x u32) for USB-C HIL verification */
 typedef struct {
@@ -344,13 +346,38 @@ typedef struct {
 
 extern volatile GfxProHwLutStats g_pro_hwlut_stats;
 
+/* Limits of a LUT file and the reasons to refuse one */
+#define PRO_HWLUT_SD_MAX_CUBE_BYTES     (8u * 1024u * 1024u)
+#define PRO_HWLUT_SD_FIND_ENTRY_BYTES   160u
+#define PRO_HWLUT_SD_FIND_MAX           32u     /* files looked at in LUTS */
+
+typedef enum {
+    PRO_HWLUT_SD_ERR_BUSY       = -10,
+    PRO_HWLUT_SD_ERR_NO_CARD    = -11,
+    PRO_HWLUT_SD_ERR_NOT_FOUND  = -12,
+    PRO_HWLUT_SD_ERR_LOCKED     = -13,
+    PRO_HWLUT_SD_ERR_BAD_CTX    = -14,
+    PRO_HWLUT_SD_ERR_IO         = -15
+} ProHwLutSdError;
+
 uint32_t gfx_pro_hwlut_live_get_count(void);
+#if defined(__arm__) && !defined(PRO_HWLUT_HOST_TEST)
+uint32_t gfx_pro_hwlut_live_enabled(const void *ctx, uint32_t is_liveview);
+#endif
 uint32_t gfx_pro_hwlut_live_get_ptr(void **out_ptr, uint32_t lut_id);
 void gfx_pro_hwlut_live_film_sim_to_lut(const void *ctx, uint32_t is_liveview,
                                         uint8_t *out_bypass, uint8_t *out_lut_id);
+/* The path of a LUT in a folder entry of stock's file search, 0 when it is something else. */
+uint32_t pro_hwlut_cube_entry(char *out_path, uint32_t out_cap, char drive, const uint8_t *entry);
+uint32_t pro_hwlut_flog_entry(char *out_path, uint32_t out_cap, char drive, const uint8_t *entry);
+/* The LUT from the card: 16 x 16 x 16 nodes. Setting this one pointer is the whole change of look. */
+const uint16_t *gfx_pro_hwlut_card_lut(void);
+void gfx_pro_hwlut_set_card_lut(const uint16_t *lut);
 #if !defined(__arm__) || defined(PRO_HWLUT_HOST_TEST)
 void gfx_pro_hwlut_live_set_host_shims(uint32_t (*get_mode_fn)(void),
                                        ProStockFilmSimToLutFn stock_fn);
+void gfx_pro_hwlut_live_set_host_log_shim(uint32_t (*get_log_mode_fn)(void));
+void gfx_pro_hwlut_live_set_host_custom_lut_shim(uint32_t (*get_custom_lut_fn)(void));
 #endif
 #endif
 
@@ -359,6 +386,7 @@ void pro_hwlut_build_identity(uint16_t *dst_4096x4);
 void pro_hwlut_build_reala_ace(uint16_t *dst_4096x4);
 void pro_hwlut_build_forte_chrome(uint16_t *dst_4096x4);
 void pro_hwlut_build_nostalgic_plus(uint16_t *dst_4096x4);
+void pro_hwlut_build_natural_color(uint16_t *dst_4096x4);
 void pro_hwlut_build_flog2_to_rec709(uint16_t *dst_4096x4);
 uint32_t pro_hwlut_crc32(const void *data, uint32_t len);
 
